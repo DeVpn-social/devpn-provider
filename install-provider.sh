@@ -3,7 +3,7 @@
 # DeVpn Provider Installer (DIY)
 # Usage: curl -sSL https://api.devpn.org/static/install-provider.sh | sudo bash -s -- --token YOUR_TOKEN
 # ─────────────────────────────────────────────────────────────────────
-set -e
+# set -e removed — errors handled explicitly
 
 API_URL="https://api.devpn.org"
 INSTALL_DIR="/opt/devpn"
@@ -59,11 +59,24 @@ echo "  DeVpn Provider Installer (DIY)"
 echo "══════════════════════════════════════════════════════════"
 echo ""
 
+# --- Disable IPv6 (force IPv4 for traffic verification) ---
+info "Disabling IPv6 (required for traffic verification)..."
+sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
+sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1
+if ! grep -q "net.ipv6.conf.all.disable_ipv6" /etc/sysctl.conf 2>/dev/null; then
+    echo "" >> /etc/sysctl.conf
+    echo "# DeVpn — disable IPv6 for traffic verification" >> /etc/sysctl.conf
+    echo "net.ipv6.conf.all.disable_ipv6=1" >> /etc/sysctl.conf
+    echo "net.ipv6.conf.default.disable_ipv6=1" >> /etc/sysctl.conf
+fi
+sysctl -p > /dev/null 2>&1 || true
+info "IPv6 disabled — node will report IPv4 for verification"
+
 # ─── Install dependencies ───────────────────────────────────────────
 info "Installing dependencies..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq > /dev/null 2>&1
-apt-get install -y -qq wireguard python3 python3-pip python3-venv curl jq miniupnpc > /dev/null 2>&1 speedtest-cli
+apt-get install -y -qq wireguard python3 python3-pip python3-venv curl jq miniupnpc speedtest-cli > /dev/null 2>&1 || true
 log "Dependencies installed"
 
 # ─── Check Python 3 ─────────────────────────────────────────────────
@@ -80,7 +93,7 @@ mkdir -p "$INSTALL_DIR"
 
 # ─── Download agent script ──────────────────────────────────────────
 info "Downloading DeVpn provider agent..."
-curl -sSL "$AGENT_URL" -o "$INSTALL_DIR/dvpn-provider.py"
+curl -4 -sSL "$AGENT_URL" -o "$INSTALL_DIR/dvpn-provider.py"
 chmod +x "$INSTALL_DIR/dvpn-provider.py"
 log "Agent downloaded to $INSTALL_DIR/dvpn-provider.py"
 
@@ -162,23 +175,34 @@ print(json.dumps({
     'country': '$COUNTRY',
     'max_concurrent_users': 10,
     'diy_token': '$DIY_TOKEN',
-    'upnp_enabled': false,
+    'upnp_enabled': False,
     'external_ip': '$PUBLIC_IP',
     'wg_port': 51820
 }))
 ")
 
-REG_RESPONSE=$(curl -s -X POST "$API_URL/api/provider/register" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $DIY_TOKEN" \
-    -d "$REG_PAYLOAD")
+REG_STATUS=""
+AGENT_TOKEN=""
+DIY_LINKED=""
+for REG_ATTEMPT in 1 2 3; do
+    REG_RESPONSE=$(curl -4 -s --max-time 15 -X POST "$API_URL/api/provider/register" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $DIY_TOKEN" \
+        -d "$REG_PAYLOAD" 2>/dev/null || echo '{"status":"curl_failed"}')
 
-REG_STATUS=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo "")
-AGENT_TOKEN=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('agent_token',''))" 2>/dev/null || echo "")
-DIY_LINKED=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('diy_linked',''))" 2>/dev/null || echo "")
+    REG_STATUS=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo "")
+    AGENT_TOKEN=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('agent_token',''))" 2>/dev/null || echo "")
+    DIY_LINKED=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('diy_linked',''))" 2>/dev/null || echo "")
+
+    if [ "$REG_STATUS" = "registered" ] || [ "$REG_STATUS" = "updated" ] || [ "$REG_STATUS" = "created" ]; then
+        break
+    fi
+    log "Registration attempt $REG_ATTEMPT failed ($REG_STATUS). Retrying in 5s..."
+    sleep 5
+done
 
 if [ "$REG_STATUS" != "registered" ] && [ "$REG_STATUS" != "updated" ] && [ "$REG_STATUS" != "created" ]; then
-    err "Registration failed. API response:"
+    err "Registration failed after 3 attempts. API response:"
     echo "$REG_RESPONSE" | python3 -m json.tool 2>/dev/null || echo "$REG_RESPONSE"
     exit 1
 fi
@@ -193,6 +217,7 @@ info "Checking NAT status..."
 LOCAL_IPS=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+\.\d+\.\d+\.\d+' | grep -v '127.0.0.1')
 BEHIND_NAT=false
 UPNP_ENABLED=false
+IS_CGNAT="false"
 EXTERNAL_IP="$PUBLIC_IP"
 PORT_FORWARD_NEEDED=false
 
@@ -234,6 +259,41 @@ if [ "$BEHIND_NAT" = true ]; then
     fi
 fi
 
+
+# ===== CGNAT DETECTION =====
+IS_CGNAT="false"
+
+if [ "$BEHIND_NAT" = true ]; then
+    # Method 1: Check if default gateway is in CGNAT range (100.64.0.0/10)
+    GW_IP=$(ip route | grep default | awk '{print $3}' | head -1)
+    if echo "$GW_IP" | grep -qE "^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\."; then
+        IS_CGNAT="true"
+        info "CGNAT detected: gateway $GW_IP is in CGNAT range"
+    fi
+
+    # Method 2: If UPnP got an external IP, check if THAT is also private/CGNAT
+    if [ "$IS_CGNAT" = "false" ] && [ "$UPNP_ENABLED" = true ] && [ -n "$UPNP_EXT_IP" ]; then
+        if echo "$UPNP_EXT_IP" | grep -qE "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.)"; then
+            IS_CGNAT="true"
+            info "CGNAT detected: UPnP external IP $UPNP_EXT_IP is private/CGNAT"
+        fi
+    fi
+
+    # Method 3: If behind NAT, UPnP failed, and port unreachable — likely CGNAT
+    if [ "$IS_CGNAT" = "false" ] && [ "$UPNP_ENABLED" = false ] && [ "$PORT_FORWARD_NEEDED" = true ]; then
+        CGNAT_HOPS=$(traceroute -n -m 4 -w 2 -q 1 $PUBLIC_IP 2>/dev/null | grep -cE "100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." || echo "0")
+        if [ "$CGNAT_HOPS" -gt 0 ]; then
+            IS_CGNAT="true"
+            info "CGNAT detected: traceroute shows CGNAT hops"
+        else
+            IS_CGNAT="likely"
+            info "CGNAT possible: behind NAT, no UPnP, port unreachable"
+        fi
+    fi
+fi
+
+info "CGNAT status: $IS_CGNAT"
+
 # ─── Configure WireGuard (wg0 for VPN serving) ──────────────────────
 info "Configuring WireGuard VPN interface (wg0)..."
 DEFAULT_IFACE=$(ip route | grep default | awk '{print $5}' | head -1)
@@ -260,6 +320,35 @@ wg-quick up wg0
 systemctl enable wg-quick@wg0 2>/dev/null || true
 log "WireGuard wg0 configured and running"
 
+# --- Verify port 51820 is reachable from the internet ---
+if [ -n "$PUBLIC_IP" ]; then
+    info "Verifying port 51820 (UDP) is reachable from the internet..."
+    sleep 2
+    PORT_OPEN=false
+    # Try external port check service
+    PORT_RESULT=$(curl -4 -s --max-time 12 "https://portchecker.io/api/v1/query" \
+        -H "Content-Type: application/json" \
+        -d "{\"host\":\"$PUBLIC_IP\",\"ports\":[\"51820\"]}" 2>/dev/null || echo "{}")
+    if echo "$PORT_RESULT" | grep -qi '"open"'; then
+        PORT_OPEN=true
+    fi
+    # Backup: try control plane verify endpoint
+    if [ "$PORT_OPEN" = false ]; then
+        VERIFY_RESULT=$(curl -4 -s --max-time 12 "$API_URL/api/provider/verify/$PUBLIC_IP" 2>/dev/null || echo "{}")
+        if echo "$VERIFY_RESULT" | grep -qi '"reachable".*true\|"verified".*true'; then
+            PORT_OPEN=true
+        fi
+    fi
+    if [ "$PORT_OPEN" = true ]; then
+        info "Port 51820 verified OPEN — your node will pass traffic verification!"
+    else
+        warn "WARNING: Port 51820 may not be reachable from the internet."
+        info "Your node may fail traffic verification and not earn rewards."
+        warn "Fix: curl -sSL https://api.devpn.org/static/fix-network.sh | sudo bash"
+        warn "Help: https://devpn.org/help-port-forward"
+    fi
+fi
+
 # ─── Save config ────────────────────────────────────────────────────
 python3 -c "
 import json
@@ -273,7 +362,8 @@ config = {
     'tunnel_subnet': '10.0.0.0/24',
     'version': '4.0.0',
     'installed_at': datetime.now().isoformat(),
-    'diy': True
+    'diy': True,
+    'is_cgnat': '$IS_CGNAT'
 }
 with open('$CONFIG_FILE', 'w') as f:
     json.dump(config, f, indent=2)

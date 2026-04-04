@@ -3,7 +3,7 @@
 # Runs once on first boot to generate unique identity and register with CP1.
 # After successful registration, creates /opt/devpn/.registered to skip on future boots.
 
-set -e
+# set -e removed — errors handled explicitly per-command
 
 MARKER="/opt/devpn/.registered"
 CONFIG_DIR="/opt/dvpn-node"
@@ -24,25 +24,42 @@ fi
 
 log "=== DeVpn First Boot ==="
 
+# --- Disable IPv6 (force IPv4 for traffic verification) ---
+log "Disabling IPv6 (required for traffic verification)..."
+sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
+sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1
+if ! grep -q "net.ipv6.conf.all.disable_ipv6" /etc/sysctl.conf 2>/dev/null; then
+    echo "" >> /etc/sysctl.conf
+    echo "# DeVpn — disable IPv6 for traffic verification" >> /etc/sysctl.conf
+    echo "net.ipv6.conf.all.disable_ipv6=1" >> /etc/sysctl.conf
+    echo "net.ipv6.conf.default.disable_ipv6=1" >> /etc/sysctl.conf
+fi
+sysctl -p > /dev/null 2>&1 || true
+log "IPv6 disabled — node will report IPv4 for verification"
+
+# Give DHCP time to settle after IPv6 disable
+sleep 5
+
 # Wait for network (up to 60 seconds)
 log "Waiting for network..."
-for i in $(seq 1 60); do
-    if curl -s --max-time 3 -o /dev/null https://api.devpn.org/api/exits/available; then
+for i in $(seq 1 90); do
+    if curl -4 -s --max-time 5 -o /dev/null https://api.devpn.org/api/exits/available; then
         log "Network ready."
         break
     fi
-    if [ $i -eq 60 ]; then
-        log "ERROR: No network after 60s. Will retry on next boot."
+    if [ $i -eq 90 ]; then
+        log "ERROR: No network after 180s. Will retry on next boot."
         exit 1
     fi
-    sleep 1
+    sleep 2
 done
+
 
 # Install UPnP client if not present
 if ! command -v upnpc &> /dev/null; then
     log "Installing miniupnpc..."
-    apt-get update -qq > /dev/null 2>&1
-    apt-get install -y -qq miniupnpc > /dev/null 2>&1
+    apt-get update -qq > /dev/null 2>&1 || true
+    apt-get install -y -qq miniupnpc > /dev/null 2>&1 || true
     log "miniupnpc installed"
 fi
 
@@ -161,8 +178,8 @@ sysctl -p /etc/sysctl.d/99-devpn-forward.conf 2>/dev/null
 log "IP forwarding persisted in /etc/sysctl.d/99-devpn-forward.conf"
 
 # Install iptables-persistent to survive reboots
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent > /dev/null 2>&1
-netfilter-persistent save 2>/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent > /dev/null 2>&1 || true
+netfilter-persistent save 2>/dev/null || true
 log "iptables rules saved (iptables-persistent)"
 
 # --- NAT Detection & UPnP Port Forwarding ---
@@ -215,25 +232,101 @@ else
     log "Public IP on local interface — direct connection mode."
 fi
 
+
+# ===== CGNAT DETECTION =====
+IS_CGNAT="false"
+
+if [ "$BEHIND_NAT" = "true" ]; then
+    # Method 1: Check if default gateway is in CGNAT range (100.64.0.0/10)
+    GW_IP=$(ip route | grep default | awk '{print $3}' | head -1)
+    if echo "$GW_IP" | grep -qE "^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\."; then
+        IS_CGNAT="true"
+        log "CGNAT detected: gateway $GW_IP is in CGNAT range"
+    fi
+
+    # Method 2: If UPnP got an external IP, check if THAT is also private/CGNAT
+    if [ "$IS_CGNAT" = "false" ] && [ "$UPNP_ENABLED" = "true" ] && [ -n "$UPNP_EXT_IP" ]; then
+        if echo "$UPNP_EXT_IP" | grep -qE "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.)"; then
+            IS_CGNAT="true"
+            log "CGNAT detected: UPnP external IP $UPNP_EXT_IP is private/CGNAT"
+        fi
+    fi
+
+    # Method 3: If behind NAT, UPnP failed, and port unreachable — likely CGNAT
+    if [ "$IS_CGNAT" = "false" ] && [ "$UPNP_ENABLED" = "false" ] && [ "$PORT_FORWARD_NEEDED" = "true" ]; then
+        CGNAT_HOPS=$(traceroute -n -m 4 -w 2 -q 1 $PUBLIC_IP 2>/dev/null | grep -cE "100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\." || echo "0")
+        if [ "$CGNAT_HOPS" -gt 0 ]; then
+            IS_CGNAT="true"
+            log "CGNAT detected: traceroute shows CGNAT hops"
+        else
+            IS_CGNAT="likely"
+            log "CGNAT possible: behind NAT, no UPnP, port unreachable"
+        fi
+    fi
+fi
+
+log "CGNAT status: $IS_CGNAT"
+
+# --- Verify port 51820 is reachable from the internet ---
+if [ -n "$PUBLIC_IP" ]; then
+    log "Verifying port 51820 (UDP) is reachable from the internet..."
+    sleep 2
+    PORT_OPEN=false
+    # Try external port check service
+    PORT_RESULT=$(curl -4 -s --max-time 12 "https://portchecker.io/api/v1/query" \
+        -H "Content-Type: application/json" \
+        -d "{\"host\":\"$PUBLIC_IP\",\"ports\":[\"51820\"]}" 2>/dev/null || echo "{}")
+    if echo "$PORT_RESULT" | grep -qi '"open"'; then
+        PORT_OPEN=true
+    fi
+    # Backup: try control plane verify endpoint
+    if [ "$PORT_OPEN" = false ]; then
+        VERIFY_RESULT=$(curl -4 -s --max-time 12 "$API_URL/api/provider/verify/$PUBLIC_IP" 2>/dev/null || echo "{}")
+        if echo "$VERIFY_RESULT" | grep -qi '"reachable".*true\|"verified".*true'; then
+            PORT_OPEN=true
+        fi
+    fi
+    if [ "$PORT_OPEN" = true ]; then
+        log "Port 51820 verified OPEN — your node will pass traffic verification!"
+    else
+        log "WARNING: Port 51820 may not be reachable from the internet."
+        log "Your node may fail traffic verification and not earn rewards."
+        log "Fix: curl -4 -sSL https://api.devpn.org/static/fix-network.sh | sudo bash"
+        log "Help: https://devpn.org/help-port-forward"
+    fi
+fi
+
 # Build registration JSON with UPnP info
 REG_JSON="{\"provider_id\":\"$PROVIDER_ID\",\"public_key\":\"$PUBKEY\",\"public_ip\":\"$PUBLIC_IP\",\"city\":\"$CITY\",\"country\":\"$COUNTRY\",\"max_concurrent_users\":10,\"upnp_enabled\":$UPNP_ENABLED,\"external_ip\":\"$EXTERNAL_IP\",\"wg_port\":51820"
 if [ -n "$CLAIM_CODE" ]; then
     REG_JSON="$REG_JSON,\"claim_code\":\"$CLAIM_CODE\""
 fi
-REG_JSON="$REG_JSON}"
+REG_JSON="$REG_JSON,\"is_cgnat\":\"$IS_CGNAT\"}"
 
-# Register with API
+# Register with API (3 retries)
 log "Registering with DeVpn..."
-REG_RESPONSE=$(curl -s --max-time 10 -X POST "$API_URL/api/provider/register" \
-    -H "Content-Type: application/json" \
-    -d "$REG_JSON")
+REG_STATUS=""
+AGENT_TOKEN=""
+HW_LINKED=""
+for REG_ATTEMPT in 1 2 3; do
+    REG_RESPONSE=$(curl -4 -s --max-time 15 -X POST "$API_URL/api/provider/register" \
+        -H "Content-Type: application/json" \
+        -d "$REG_JSON" 2>/dev/null || echo '{"status":"curl_failed"}')
 
-REG_STATUS=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
-AGENT_TOKEN=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('agent_token',''))" 2>/dev/null || echo "")
-HW_LINKED=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('hw_linked',''))" 2>/dev/null || echo "")
+    REG_STATUS=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
+    AGENT_TOKEN=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('agent_token',''))" 2>/dev/null || echo "")
+    HW_LINKED=$(echo "$REG_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('hw_linked',''))" 2>/dev/null || echo "")
+
+    if [ "$REG_STATUS" = "registered" ] || [ "$REG_STATUS" = "updated" ] || [ "$REG_STATUS" = "created" ] || [ "$REG_STATUS" = "exists" ]; then
+        log "Registration attempt $REG_ATTEMPT: SUCCESS ($REG_STATUS)"
+        break
+    fi
+    log "Registration attempt $REG_ATTEMPT failed (status=$REG_STATUS). Retrying in 5s..."
+    sleep 5
+done
 
 if [ "$REG_STATUS" != "registered" ] && [ "$REG_STATUS" != "updated" ] && [ "$REG_STATUS" != "created" ] && [ "$REG_STATUS" != "exists" ]; then
-    log "ERROR: Registration failed. Response: $REG_RESPONSE"
+    log "ERROR: Registration failed after 3 attempts. Response: $REG_RESPONSE"
     exit 1
 fi
 log "Registration: $REG_STATUS"
@@ -250,7 +343,7 @@ fi
 # Run connectivity check if UPnP succeeded or direct connection
 if [ "$UPNP_ENABLED" = "true" ] || [ "$BEHIND_NAT" = "false" ]; then
     log "Requesting connectivity check..."
-    CHECK_RESPONSE=$(curl -s --max-time 15 -X POST "$API_URL/api/provider/connectivity-check" \
+    CHECK_RESPONSE=$(curl -4 -s --max-time 15 -X POST "$API_URL/api/provider/connectivity-check" \
         -H "Content-Type: application/json" \
         -d "{\"provider_id\":\"$PROVIDER_ID\",\"agent_token\":\"$AGENT_TOKEN\"}" 2>/dev/null || echo '{}')
     CHECK_STATUS=$(echo "$CHECK_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
@@ -260,7 +353,7 @@ if [ "$UPNP_ENABLED" = "true" ] || [ "$BEHIND_NAT" = "false" ]; then
         # UPnP succeeded but connectivity check failed — likely double NAT
         log "WARNING: UPnP succeeded but connectivity check failed — possible double NAT"
         log "Reporting double_nat status to CP1..."
-        curl -s --max-time 10 -X POST "$API_URL/api/provider/heartbeat"             -H "Content-Type: application/json"             -d "{\"provider_id\":\"$PROVIDER_ID\",\"agent_token\":\"$AGENT_TOKEN\",\"connectivity_status\":\"double_nat\"}" 2>/dev/null || true
+        curl -4 -s --max-time 10 -X POST "$API_URL/api/provider/heartbeat"             -H "Content-Type: application/json"             -d "{\"provider_id\":\"$PROVIDER_ID\",\"agent_token\":\"$AGENT_TOKEN\",\"connectivity_status\":\"double_nat\"}" 2>/dev/null || true
         log "Double NAT: node is behind two routers. See devpn.org/help/port-forward#double-nat"
     else
         log "Connectivity check: $CHECK_STATUS (may need time to propagate)"
@@ -269,15 +362,15 @@ fi
 
 # --- Speed Test (report actual speed for correct tier) ---
 log "Running initial speed test..."
-apt-get install -y -qq speedtest-cli > /dev/null 2>&1 || pip3 install speedtest-cli > /dev/null 2>&1
+apt-get install -y -qq speedtest-cli > /dev/null 2>&1 || pip3 install speedtest-cli > /dev/null 2>&1 || true
 
-SPEED_JSON=$(speedtest-cli --json 2>/dev/null || echo '{}')
+SPEED_JSON=$(timeout 45 speedtest-cli --json 2>/dev/null || echo '{}')
 DL_SPEED=$(echo "$SPEED_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(round(d.get('download',0)/1000000, 1))" 2>/dev/null || echo "0")
 UL_SPEED=$(echo "$SPEED_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(round(d.get('upload',0)/1000000, 1))" 2>/dev/null || echo "0")
 
 if [ "$DL_SPEED" != "0" ] && [ -n "$DL_SPEED" ]; then
     log "Speed test: ${DL_SPEED} Mbps down / ${UL_SPEED} Mbps up"
-    SPEED_RESP=$(curl -s --max-time 15 -X POST "$API_URL/api/provider/update-speed" \
+    SPEED_RESP=$(curl -4 -s --max-time 15 -X POST "$API_URL/api/provider/update-speed" \
         -H "Content-Type: application/json" \
         -d "{\"provider_id\":\"$PROVIDER_ID\",\"agent_token\":\"$AGENT_TOKEN\",\"speed_mbps\":$DL_SPEED,\"upload_mbps\":$UL_SPEED}" 2>/dev/null || echo '{}')
     SPEED_TIER=$(echo "$SPEED_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('speed_tier','unknown'))" 2>/dev/null || echo "unknown")
@@ -308,7 +401,8 @@ config = {
     'wallet_address': '',
     'agent_token': '$AGENT_TOKEN',
     'upnp_enabled': $( [ "$UPNP_ENABLED" = "true" ] && echo True || echo False ),
-    'port_forward_needed': $( [ "$PORT_FORWARD_NEEDED" = "true" ] && echo True || echo False )
+    'port_forward_needed': $( [ "$PORT_FORWARD_NEEDED" = "true" ] && echo True || echo False ),
+    'is_cgnat': '$IS_CGNAT'
 }
 with open('$CONFIG_FILE', 'w') as f:
     json.dump(config, f, indent=4)
@@ -321,8 +415,58 @@ cp "$CONFIG_FILE" "$DEVPN_DIR/config.json" 2>/dev/null || true
 # Reset stats
 echo '{}' > "$DEVPN_DIR/stats.json"
 
+
+# --- Pin static IP so local address survives reboots ---
+log "Configuring static IP to prevent local IP changes..."
+DHCPCD_CONF="/etc/dhcpcd.conf"
+if [ -f "$DHCPCD_CONF" ] && ! grep -q "# DeVpn static IP" "$DHCPCD_CONF" 2>/dev/null; then
+    CURRENT_IP_CIDR=$(ip -4 addr show "$DEFAULT_IFACE" | grep 'inet ' | awk '{print $2}' | head -1)
+    CURRENT_GW=$(ip route | grep default | awk '{print $3}' | head -1)
+    if [ -n "$CURRENT_IP_CIDR" ] && [ -n "$CURRENT_GW" ]; then
+        cat >> "$DHCPCD_CONF" << STATICEOF
+
+# DeVpn static IP — prevents local IP changes that break port forwarding
+interface $DEFAULT_IFACE
+static ip_address=$CURRENT_IP_CIDR
+static routers=$CURRENT_GW
+static domain_name_servers=8.8.8.8 8.8.4.4
+STATICEOF
+        touch /opt/devpn/.static-ip-set
+        log "Static IP pinned: $CURRENT_IP_CIDR via $CURRENT_GW on $DEFAULT_IFACE"
+    else
+        log "WARNING: Could not determine IP/gateway for static config"
+    fi
+else
+    log "Static IP already configured or dhcpcd.conf not found"
+fi
+
+# --- Install network persistence service (UPnP re-forward on boot) ---
+log "Installing network persistence service..."
+curl -4 -sSL "$API_URL/static/devpn-static-ip.sh" -o /opt/devpn/devpn-static-ip.sh
+chmod +x /opt/devpn/devpn-static-ip.sh
+
+cat > /etc/systemd/system/devpn-network-persist.service << 'NPSVC'
+[Unit]
+Description=DeVpn Network Persistence (Static IP + UPnP)
+After=network-online.target
+Wants=network-online.target
+Before=devpn-agent.service wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/devpn/devpn-static-ip.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+NPSVC
+systemctl daemon-reload
+systemctl enable devpn-network-persist
+log "Network persistence service installed (static IP + UPnP on every boot)"
+
 # Mark as registered
 touch "$MARKER"
+log "Provider Agreement: https://devpn.org/provider-agreement"
 log "=== First boot complete. Provider $PROVIDER_ID registered and ready. ==="
 
 # Agent will start automatically after this service completes (systemd dependency)

@@ -31,7 +31,7 @@ import threading
 import hashlib
 from datetime import datetime
 
-VERSION = "4.0.4"
+VERSION = "4.3.8"
 IS_WINDOWS = platform.system() == "Windows"
 
 if IS_WINDOWS:
@@ -75,7 +75,7 @@ INTERNAL_SUBNET = "10.0.0."
 INTERNAL_GW = "10.0.0.1"
 
 HEARTBEAT_INTERVAL = 30
-PEER_SYNC_INTERVAL = 30
+PEER_SYNC_INTERVAL = 5
 SPEEDTEST_INTERVAL = 86400  # 24 hours - daily speed test builds 7-day avg
 
 DOWNLOAD_TEST_URL = "http://speedtest.newark.linode.com/100MB-newark.bin"
@@ -899,6 +899,12 @@ def send_heartbeat(pid, peers):
         tx = sum(p["bytes_sent"] for p in peers.values())
         act = sum(1 for p in peers.values() if p["active"])
         data = {"provider_id": pid, "online": True, "current_users": len(peers), "bytes_sent": tx, "bytes_received": rx, "version": VERSION}
+        try:
+            _cfg = load_config() or {}
+            if _cfg.get("is_cgnat"): data["is_cgnat"] = _cfg["is_cgnat"]
+
+        except Exception as _de:
+            log(f"Heartbeat config read error: {_de}")
         data.update(get_location_agent())
         for k in ("speed_mbps", "upload_mbps", "latency_ms"):
             v = run_speedtest_agent().get(k)
@@ -1016,6 +1022,66 @@ def write_stats_json(pid, peers, config, hb_result=None):
         os.rename(tmp, STATS_FILE)
     except Exception as e:
         log(f"Stats write error: {e}")
+
+
+NODE_DATA_FILE = "/home/devpn/node_data.json"
+
+def write_node_data(pid, peers, hb_result):
+    """Write /home/devpn/node_data.json for the e-ink display script."""
+    if not os.path.isdir("/home/devpn"):
+        return
+
+    hb = hb_result.get("heartbeat", {}) if hb_result and isinstance(hb_result, dict) else {}
+
+    # Active sessions
+    sessions = sum(1 for p in peers.values() if p.get("active"))
+
+    # Bandwidth today in MB
+    bw_rx = sum(p["bytes_received"] for p in peers.values())
+    bw_tx = sum(p["bytes_sent"] for p in peers.values())
+    bandwidth_mb = int((bw_rx + bw_tx) / (1024 * 1024))
+
+    # Uptime percentage
+    uptime_pct = 0.0
+    if _agent_start_time:
+        elapsed = time.time() - _agent_start_time
+        if elapsed > 0:
+            uptime_pct = min(100.0, round(elapsed / 864 * 100, 1) if elapsed < 86400 else 100.0)
+
+    # Speed tier from local speed test data
+    spd = speed_data.get("speed_mbps") or 0
+    if spd >= 501: speed_tier = "Diamond"
+    elif spd >= 251: speed_tier = "Platinum"
+    elif spd >= 101: speed_tier = "Gold"
+    elif spd >= 51: speed_tier = "Silver"
+    else: speed_tier = "Bronze"
+
+    # Staking multiplier from config
+    cfg = load_config()
+    stk = cfg.get("staking_multiplier", 1.0)
+    staking_mult = f"{float(stk):.1f}x" if stk else "1.0x"
+
+    data = {
+        "online": True,
+        "yesterday": float(hb.get("dvpn_earned_today") or 0),
+        "total_earned": float(hb.get("dvpn_earned_total") or 0),
+        "pending": float(hb.get("dvpn_pending") or 0),
+        "sessions": sessions,
+        "bandwidth_mb": bandwidth_mb,
+        "uptime_pct": uptime_pct,
+        "speed_tier": speed_tier,
+        "staking_mult": staking_mult,
+        "version": VERSION,
+        "node_id": pid,
+    }
+
+    try:
+        tmp = NODE_DATA_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.rename(tmp, NODE_DATA_FILE)
+    except Exception as e:
+        log(f"node_data.json write error: {e}")
 
 
 def _stats_http_handler():
@@ -1159,6 +1225,16 @@ def renew_upnp():
             log(f"UPnP renewed: {local_ip}:51820")
         else:
             log(f"UPnP renewal failed (rc={rc}): {err[:100]}")
+        # Renew relay ports if this node is a relay
+        try:
+            result = subprocess.run(["ip", "link", "show", "wg-relay"], capture_output=True)
+            if result.returncode == 0:
+                subprocess.run(["upnpc", "-a", local_ip, "51821", "51821", "UDP"], capture_output=True, timeout=10)
+                socat_check = subprocess.run(["pgrep", "-f", "UDP4-LISTEN:51822"], capture_output=True)
+                if socat_check.returncode == 0:
+                    subprocess.run(["upnpc", "-a", local_ip, "51822", "51822", "UDP"], capture_output=True, timeout=10)
+        except Exception:
+            pass
     except Exception as e:
         log(f"UPnP renewal error: {e}")
 
@@ -1223,6 +1299,60 @@ def update_dashboard(server_version):
         log(f"DASHBOARD UPDATE FAILED: {e}")
 
 
+def run_system_update(version, url):
+    """Download and run system-update.sh if version is newer than local."""
+    version_file = "/opt/dvpn/.system-update-version"
+
+    # Check current version
+    local_ver = ""
+    try:
+        if os.path.exists(version_file):
+            with open(version_file) as f:
+                local_ver = f.read().strip()
+    except:
+        pass
+
+    if local_ver == version:
+        return  # Already applied
+
+    log(f"SYSTEM UPDATE: {local_ver or 'none'} -> {version}")
+    try:
+        # Download script
+        req = urllib.request.Request(url, headers={"User-Agent": f"DeVpn-Provider/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            script = resp.read()
+
+        if len(script) < 100:
+            log("SYSTEM UPDATE FAILED: Script too small"); return
+
+        # Write to temp file and execute
+        tmp = "/tmp/dvpn-system-update.sh"
+        with open(tmp, "wb") as f:
+            f.write(script)
+        os.chmod(tmp, 0o755)
+
+        result = subprocess.run(
+            ["bash", tmp],
+            capture_output=True, timeout=120
+        )
+
+        if result.returncode == 0:
+            # Write version file so it only runs once
+            os.makedirs(os.path.dirname(version_file), exist_ok=True)
+            with open(version_file, "w") as f:
+                f.write(version)
+            log(f"SYSTEM UPDATE: v{version} applied successfully")
+        else:
+            stderr = result.stderr.decode()[:200] if result.stderr else ""
+            log(f"SYSTEM UPDATE: Script exited {result.returncode}: {stderr}")
+
+        # Clean up
+        try: os.remove(tmp)
+        except: pass
+    except Exception as e:
+        log(f"SYSTEM UPDATE FAILED: {e}")
+
+
 def self_update(update_url, new_version):
     """Download new version and restart agent"""
     log(f"SELF-UPDATE: Downloading v{new_version} from {update_url}")
@@ -1285,6 +1415,273 @@ def self_update(update_url, new_version):
             except: pass
         return False
 
+
+def configure_relay_peers(relay_peers):
+    """Configure wg-relay interface to accept CGNAT node tunnels."""
+    import subprocess
+
+    # Ensure socat is installed
+    if subprocess.run(["which", "socat"], capture_output=True).returncode != 0:
+        subprocess.run(["apt-get", "install", "-y", "-qq", "socat"], capture_output=True)
+        log("[RELAY] Installed socat")
+
+    WG_RELAY_IF = "wg-relay"
+    WG_RELAY_PORT = 51821
+    RELAY_KEY_DIR = "/opt/devpn/relay-keys"
+
+    os.makedirs(RELAY_KEY_DIR, exist_ok=True)
+
+    privkey_path = os.path.join(RELAY_KEY_DIR, "relay_private.key")
+    pubkey_path = os.path.join(RELAY_KEY_DIR, "relay_public.key")
+
+    if not os.path.exists(privkey_path):
+        privkey = subprocess.check_output(["wg", "genkey"]).decode().strip()
+        with open(privkey_path, "w") as f:
+            f.write(privkey)
+        os.chmod(privkey_path, 0o600)
+        pubkey = subprocess.check_output(["wg", "pubkey"], input=privkey.encode()).decode().strip()
+        with open(pubkey_path, "w") as f:
+            f.write(pubkey)
+        log("[RELAY] Generated relay keypair")
+
+    with open(privkey_path) as f:
+        relay_privkey = f.read().strip()
+    with open(pubkey_path) as f:
+        relay_pubkey = f.read().strip()
+
+    try:
+        result = subprocess.run(["ip", "link", "show", WG_RELAY_IF], capture_output=True)
+        if result.returncode != 0:
+            conf = f"[Interface]\nPrivateKey = {relay_privkey}\nListenPort = {WG_RELAY_PORT}\n\n"
+            for peer in relay_peers:
+                if peer.get("cgnat_relay_pubkey") and peer.get("tunnel_subnet"):
+                    parts = peer["tunnel_subnet"].split("/")[0].split(".")
+                    peer_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2/32"
+                    conf += f"[Peer]\n"
+                    conf += f"# {peer.get('cgnat_provider_id', 'unknown')}\n"
+                    conf += f"PublicKey = {peer['cgnat_relay_pubkey']}\n"
+                    conf += f"AllowedIPs = {peer_ip}\n\n"
+
+            conf_path = "/etc/wireguard/wg-relay.conf"
+            with open(conf_path, "w") as f:
+                f.write(conf)
+            os.chmod(conf_path, 0o600)
+
+            subprocess.run(["wg-quick", "up", WG_RELAY_IF], capture_output=True)
+            log(f"[RELAY] Started {WG_RELAY_IF} on port {WG_RELAY_PORT} with {len(relay_peers)} peers")
+            # UPnP forward relay tunnel port
+            try:
+                _lip2 = subprocess.check_output(["hostname", "-I"]).decode().strip().split()[0]
+                subprocess.run(["upnpc", "-a", _lip2, "51821", "51821", "UDP"], capture_output=True, timeout=10)
+                log(f"[RELAY] UPnP mapped port 51821 UDP")
+            except Exception:
+                pass
+        else:
+            current_peers = subprocess.check_output(["wg", "show", WG_RELAY_IF, "peers"]).decode().strip().split("\n")
+            current_peers = set(p.strip() for p in current_peers if p.strip())
+
+            for peer in relay_peers:
+                pk = peer.get("cgnat_relay_pubkey")
+                if pk and pk not in current_peers and peer.get("tunnel_subnet"):
+                    parts = peer["tunnel_subnet"].split("/")[0].split(".")
+                    peer_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2/32"
+                    subprocess.run([
+                        "wg", "set", WG_RELAY_IF,
+                        "peer", pk,
+                        "allowed-ips", peer_ip
+                    ], capture_output=True)
+                    log(f"[RELAY] Added peer {peer.get('cgnat_provider_id')}: {pk[:16]}...")
+
+    except Exception as e:
+        log(f"[RELAY] Error configuring relay peers: {e}")
+
+
+    # Start socat UDP proxy for each CGNAT peer
+    for peer in relay_peers:
+        if peer.get("tunnel_subnet") and peer.get("client_relay_port"):
+            parts = peer["tunnel_subnet"].split("/")[0].split(".")
+            cgnat_tunnel_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2"
+            client_port = peer.get("client_relay_port", 51822)
+
+            # Check if socat already running for this port
+            check = subprocess.run(["pgrep", "-f", f"UDP4-LISTEN:{client_port}"], capture_output=True)
+            if check.returncode != 0:
+                subprocess.Popen([
+                    "socat",
+                    f"UDP4-LISTEN:{client_port},fork,reuseaddr,bind=0.0.0.0",
+                    f"UDP4:{cgnat_tunnel_ip}:51820"
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log(f"[RELAY] socat proxy: port {client_port} -> {cgnat_tunnel_ip}:51820")
+
+                # UPnP forward the client relay port
+                try:
+                    _lip = subprocess.check_output(["hostname", "-I"]).decode().strip().split()[0]
+                    subprocess.run(["upnpc", "-a", _lip, str(client_port), str(client_port), "UDP"], capture_output=True, timeout=10)
+                    log(f"[RELAY] UPnP mapped port {client_port} UDP")
+                except Exception as _ue:
+                    log(f"[RELAY] UPnP mapping failed for port {client_port}: {_ue}")
+
+    # Register our relay pubkey with CP1 if not done
+    try:
+        config = load_config()
+        if not config.get("relay_pubkey_registered"):
+            resp = http_post(f"{API_URL}/api/provider/register-relay-pubkey", {
+                "provider_id": config.get("provider_id"),
+                "relay_public_key": relay_pubkey
+            })
+            if resp:
+                config["relay_pubkey_registered"] = True
+                save_config(config)
+                log("[RELAY] Registered relay pubkey with CP1")
+    except Exception as e:
+        log(f"[RELAY] Failed to register relay pubkey: {e}")
+
+
+def setup_cgnat_tunnel():
+    """If this node is CGNAT, establish outbound tunnel to assigned relay."""
+    import subprocess as _sp
+
+    config = load_config()
+    if config.get("is_cgnat") not in ("true", "likely"):
+        return
+
+    WG_RELAY_IF = "wg-relay"
+    RELAY_KEY_DIR = "/opt/devpn/relay-keys"
+    os.makedirs(RELAY_KEY_DIR, exist_ok=True)
+    pid = config.get("provider_id")
+
+    # Query CP1 for relay assignment FIRST (before handshake check)
+    try:
+        relay_info = http_get(f"{API_URL}/api/provider/my-relay?provider_id={pid}")
+        if not relay_info or not relay_info.get("assigned"):
+            log("[CGNAT] No relay assigned yet")
+            return
+    except Exception as e:
+        log(f"[CGNAT] Failed to query relay: {e}")
+        return
+
+    relay_ip = relay_info.get("relay_public_ip")
+    relay_port = relay_info.get("relay_wg_port", 51821)
+    relay_pubkey = relay_info.get("relay_pubkey")
+    tunnel_subnet = relay_info.get("tunnel_subnet")
+
+    # Detect relay change and reset if needed
+    current_relay = relay_info.get("relay_provider_id")
+    saved_relay = config.get("relay_provider_id")
+    if current_relay and saved_relay != current_relay:
+        log(f"[CGNAT] Relay assignment: {saved_relay} -> {current_relay}")
+        config["cgnat_relay_key_registered"] = False
+        config["relay_tunnel_active"] = False
+        config["relay_provider_id"] = current_relay
+        save_config(config)
+        _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+
+    # Check if tunnel already up and healthy (AFTER relay change detection)
+    result = _sp.run(["ip", "link", "show", WG_RELAY_IF], capture_output=True)
+    if result.returncode == 0:
+        # Check if current tunnel points to correct relay
+        try:
+            wg_dump = _sp.check_output(["wg", "show", WG_RELAY_IF, "endpoints"]).decode().strip()
+            if wg_dump and relay_ip and relay_ip not in wg_dump:
+                log(f"[CGNAT] Tunnel points to wrong relay, tearing down. Expected {relay_ip}, got: {wg_dump}")
+                _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+                config["cgnat_relay_key_registered"] = False
+                config["relay_tunnel_active"] = False
+                save_config(config)
+                # Fall through to rebuild below
+                result = _sp.run(["ip", "link", "show", WG_RELAY_IF], capture_output=True)
+        except Exception:
+            pass
+
+    if result.returncode == 0:
+        try:
+            hs = _sp.check_output(["wg", "show", WG_RELAY_IF, "latest-handshakes"]).decode().strip()
+            if hs:
+                parts = hs.split("\t")
+                if len(parts) >= 2 and int(parts[1]) > 0:
+                    age = int(time.time()) - int(parts[1])
+                    if age < 180:
+                        return  # Healthy
+                    else:
+                        log(f"[CGNAT] Tunnel handshake stale ({age}s), reconnecting...")
+                        _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+        except Exception:
+            pass
+
+    if not relay_ip:
+        log("[CGNAT] Relay info incomplete, waiting for key exchange")
+        return
+
+    # Generate our relay keypair if not exists
+    privkey_path = os.path.join(RELAY_KEY_DIR, "cgnat_relay_private.key")
+    pubkey_path = os.path.join(RELAY_KEY_DIR, "cgnat_relay_public.key")
+
+    if not os.path.exists(privkey_path):
+        privkey = _sp.check_output(["wg", "genkey"]).decode().strip()
+        with open(privkey_path, "w") as f:
+            f.write(privkey)
+        os.chmod(privkey_path, 0o600)
+        pubkey = _sp.check_output(["wg", "pubkey"], input=privkey.encode()).decode().strip()
+        with open(pubkey_path, "w") as f:
+            f.write(pubkey)
+        log("[CGNAT] Generated relay keypair")
+
+    with open(privkey_path) as f:
+        cgnat_privkey = f.read().strip()
+    with open(pubkey_path) as f:
+        cgnat_pubkey = f.read().strip()
+
+    # Server says no subnet = key not registered on server, reset local state
+    if not relay_info.get("tunnel_subnet") and config.get("cgnat_relay_key_registered"):
+        log("[CGNAT] Server has no tunnel_subnet — resetting local key registration")
+        config["cgnat_relay_key_registered"] = False
+        config["relay_tunnel_active"] = False
+        save_config(config)
+        _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+
+    # Register our pubkey with CP1 if not done
+    if not config.get("cgnat_relay_key_registered"):
+        try:
+            resp = http_post(f"{API_URL}/api/provider/register-relay-key", {
+                "provider_id": pid,
+                "relay_public_key": cgnat_pubkey
+            })
+            if resp:
+                config["cgnat_relay_key_registered"] = True
+                save_config(config)
+                tunnel_subnet = resp.get("tunnel_subnet", tunnel_subnet)
+                relay_pubkey = resp.get("relay_pubkey", relay_pubkey)
+                log(f"[CGNAT] Registered relay key, subnet: {tunnel_subnet}")
+        except Exception as e:
+            log(f"[CGNAT] Failed to register relay key: {e}")
+            return
+
+    if not relay_pubkey:
+        log("[CGNAT] Waiting for relay node to register its pubkey")
+        return
+
+    # Build wg-relay config — CGNAT node is .2, relay is .1
+    parts = tunnel_subnet.split("/")[0].split(".")
+    my_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2/30"
+
+    conf = f"[Interface]\nPrivateKey = {cgnat_privkey}\nAddress = {my_ip}\n\n"
+    conf += f"[Peer]\nPublicKey = {relay_pubkey}\n"
+    conf += f"Endpoint = {relay_ip}:{relay_port}\n"
+    conf += f"AllowedIPs = {parts[0]}.{parts[1]}.{parts[2]}.1/32\nPersistentKeepalive = 25\n"
+
+    conf_path = "/etc/wireguard/wg-relay.conf"
+    with open(conf_path, "w") as f:
+        f.write(conf)
+    os.chmod(conf_path, 0o600)
+
+    try:
+        _sp.run(["wg-quick", "up", WG_RELAY_IF], capture_output=True, check=True)
+        log(f"[CGNAT] Tunnel UP to relay {relay_ip}:{relay_port}")
+        config["relay_tunnel_active"] = True
+        save_config(config)
+    except _sp.CalledProcessError as e:
+        log(f"[CGNAT] Failed to start tunnel: {e}")
+
 def run_agent():
     log("=" * 55)
     log(f"  DeVpn Provider Agent v{VERSION}")
@@ -1328,11 +1725,69 @@ def run_agent():
             # Write dashboard stats
             write_stats_json(pid, peers, config, hb_result)
 
+            # Write display data for e-ink screen
+            if hb_result:
+                write_node_data(pid, peers, hb_result)
+
             # Check for dashboard auto-update
             if hb_result and isinstance(hb_result.get("heartbeat"), dict):
                 dash_ver = hb_result["heartbeat"].get("dashboard_version")
                 if dash_ver:
                     update_dashboard(dash_ver)
+
+                # Check for system update
+                sys_ver = hb_result["heartbeat"].get("system_update_version")
+                sys_url = hb_result["heartbeat"].get("system_update_url")
+                if sys_ver and sys_url:
+                    run_system_update(sys_ver, sys_url)
+
+                # Sync is_cgnat from server to local config
+                try:
+                    _srv_cgnat = hb_result["heartbeat"].get("is_cgnat")
+                    if _srv_cgnat in ("true", "likely"):
+                        _ccfg = load_config()
+                        if _ccfg.get("is_cgnat") != _srv_cgnat:
+                            _ccfg["is_cgnat"] = _srv_cgnat
+                            save_config(_ccfg)
+                            log(f"[CGNAT] Updated local config: is_cgnat = {_srv_cgnat}")
+                    # Detect relay change
+                    _srv_relay = hb_result["heartbeat"].get("relay_provider_id")
+                    if _srv_relay:
+                        _rcfg = load_config()
+                        _old_relay = _rcfg.get("relay_provider_id")
+                        if _old_relay and _old_relay != _srv_relay:
+                            log(f"[CGNAT] Relay changed: {_old_relay} -> {_srv_relay}")
+                            _rcfg["cgnat_relay_key_registered"] = False
+                            _rcfg["relay_tunnel_active"] = False
+                            _rcfg["relay_provider_id"] = _srv_relay
+                            save_config(_rcfg)
+                            import subprocess as _rsp
+                            _rsp.run(["wg-quick", "down", "wg-relay"], capture_output=True)
+                            log("[CGNAT] Old tunnel torn down, will reconnect to new relay")
+                        elif not _old_relay:
+                            log(f"[CGNAT] First relay assignment: {_srv_relay}")
+                            _rcfg["relay_provider_id"] = _srv_relay
+                            _rcfg["cgnat_relay_key_registered"] = False
+                            _rcfg["relay_tunnel_active"] = False
+                            save_config(_rcfg)
+                            import subprocess as _rsp2
+                            _rsp2.run(["wg-quick", "down", "wg-relay"], capture_output=True)
+                except Exception as _cse:
+                    log(f"CGNAT config sync error: {_cse}")
+
+                # Handle relay peers (if this node is a relay for CGNAT nodes)
+                try:
+                    _rp = hb_result["heartbeat"].get("relay_peers", [])
+                    if _rp:
+                        configure_relay_peers(_rp)
+                except Exception as _re:
+                    log(f"Relay peer config error: {_re}")
+
+                # If CGNAT node, maintain tunnel to relay
+                try:
+                    setup_cgnat_tunnel()
+                except Exception as _ce:
+                    log(f"CGNAT tunnel error: {_ce}")
 
             # Check for dashboard-triggered update
             try:
