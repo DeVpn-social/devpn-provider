@@ -21,7 +21,7 @@ The provider agent (dvpn-provider.py) turns any Linux device into a VPN exit nod
 3. Run the install command and node goes live in 60 seconds
 
 ### Files
-- dvpn-provider.py — Provider agent v4.0.4
+- dvpn-provider.py — Provider agent v4.4.0
 - install-provider.sh — One-liner install script
 - first-boot.sh — First boot provisioning for pre-flashed SD cards
 

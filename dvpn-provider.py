@@ -31,7 +31,7 @@ import threading
 import hashlib
 from datetime import datetime
 
-VERSION = "4.3.8"
+VERSION = "4.4.0"
 IS_WINDOWS = platform.system() == "Windows"
 
 if IS_WINDOWS:
@@ -47,7 +47,14 @@ if IS_WINDOWS:
     AGENT_DEST = os.path.join(CONFIG_DIR, "dvpn-provider.py")
     NAT_DIR = os.path.join(CONFIG_DIR, "windivert")
 else:
-    CONFIG_DIR = "/opt/dvpn-node"
+    # Canonical Linux install path (matches install-provider.sh).
+    # Backward compat: if a config already exists at the legacy /opt/dvpn-node,
+    # keep using that location so we don't break manually-fixed installs.
+    CONFIG_DIR = "/opt/devpn"
+    _legacy_config_dir = "/opt/dvpn-node"
+    if os.path.exists(os.path.join(_legacy_config_dir, "config.json")) and \
+       not os.path.exists(os.path.join(CONFIG_DIR, "config.json")):
+        CONFIG_DIR = _legacy_config_dir
     CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
     WG_EXE = "wg"
     WG_QUICK = "wg-quick"
@@ -1729,12 +1736,11 @@ def run_agent():
             if hb_result:
                 write_node_data(pid, peers, hb_result)
 
-            # Check for dashboard auto-update
+            # Dashboard: as of v4.4.0, dashboard.html is shipped baked into the master image.
+            # Heartbeat-triggered dashboard fetches were removed to make boot UI deterministic
+            # and eliminate runtime network dependency for boot-critical display.
+            # Future dashboard updates ship via OTA agent updates.
             if hb_result and isinstance(hb_result.get("heartbeat"), dict):
-                dash_ver = hb_result["heartbeat"].get("dashboard_version")
-                if dash_ver:
-                    update_dashboard(dash_ver)
-
                 # Check for system update
                 sys_ver = hb_result["heartbeat"].get("system_update_version")
                 sys_url = hb_result["heartbeat"].get("system_update_url")
