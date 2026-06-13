@@ -31,7 +31,23 @@ import threading
 import hashlib
 from datetime import datetime
 
-VERSION = "4.4.0"
+VERSION = "4.4.26"
+
+def _read_image_version():
+    try:
+        with open("/opt/devpn/image-version") as _f:
+            return (_f.read().strip() or None)
+    except Exception:
+        return None
+
+IMAGE_VERSION = _read_image_version()
+
+def _vt(v):
+    """Semver tuple for correct version compare ('4.4.9' < '4.4.10'). String compare was buggy."""
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except Exception:
+        return (0,)
 IS_WINDOWS = platform.system() == "Windows"
 
 if IS_WINDOWS:
@@ -128,20 +144,24 @@ def wg_cmd(*args):
         return r.stdout.strip() if r.returncode == 0 else None
     except: return None
 
-def http_post(url, data):
+def http_post(url, data, token=None):
     try:
         payload = json.dumps(data).encode("utf-8")
+        _hdrs = {"Content-Type": "application/json", "User-Agent": "DeVpnProvider/4.0"}
+        if token: _hdrs["X-Agent-Token"] = token
         req = urllib.request.Request(url, data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "DeVpnProvider/4.0"}, method="POST")
+            headers=_hdrs, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
     except Exception as e:
         log(f"HTTP POST error ({url}): {e}")
         return None
 
-def http_get(url):
+def http_get(url, token=None):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "DeVpnProvider/4.0"})
+        _hdrs = {"User-Agent": "DeVpnProvider/4.0"}
+        if token: _hdrs["X-Agent-Token"] = token
+        req = urllib.request.Request(url, headers=_hdrs)
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode())
     except Exception as e:
@@ -753,7 +773,7 @@ def run_uninstall():
             pid = cfg.get("provider_id")
             if pid:
                 print(f"[...] Unregistering {pid} from network...")
-                result = http_post(f"{API_URL}/api/provider/unregister", {"provider_id": pid})
+                result = http_post(f"{API_URL}/api/provider/unregister", {"provider_id": pid}, token=cfg.get("agent_token"))
                 if result:
                     print(f"[OK] Unregistered: {result.get('status', 'done')}")
                 else:
@@ -849,6 +869,28 @@ def run_speedtest_agent():
     log(f"Speed: {speed_data.get('speed_mbps','?')} dn / {speed_data.get('upload_mbps','?')} up Mbps, lat: {speed_data.get('latency_ms','?')} ms")
     return speed_data
 
+def _socat_dedupe_plan(ps_lines, want_listen, want_target):
+    """[v4.4.20] PURE (unit-tested): given pgrep lines for one client port, decide which socats to kill.
+    Returns (correct_count, kill_pids). kill_pids = mismatched-target socats + ALL-BUT-ONE duplicate
+    correct socats -> guarantees exactly one correct socat survives per port. A restart/promotion can
+    leave several identical socats bound to the same port (reuseaddr), which silently scramble UDP
+    replies (the ~272-socat Lynbrook outage); the old code only killed mismatches, never duplicates."""
+    correct, kill = [], []
+    for line in ps_lines:
+        if want_listen not in line:
+            continue
+        parts = line.split(None, 1)
+        if not parts:
+            continue
+        pid = parts[0]
+        if want_target in line and "fork,reuseaddr" in line:
+            correct.append(pid)
+        elif "UDP4:" in line and want_target not in line:
+            kill.append(pid)        # mismatched target on this port
+    kill += correct[1:]             # collapse duplicate correct -> keep the first
+    return (len(correct), kill)
+
+
 def get_wg_peers():
     peers = {}
     try:
@@ -886,7 +928,7 @@ def remove_peer(pk):
 
 def sync_peers(pid):
     try:
-        data = http_get(f"{API_URL}/api/provider/{pid}/peers")
+        data = http_get(f"{API_URL}/api/provider/{pid}/peers", token=AGENT_TOKEN)
         if not data: return 0, 0
         sessions = data.get("peers", [])
         expected = {s["public_key"] for s in sessions}
@@ -900,18 +942,412 @@ def sync_peers(pid):
     except Exception as e:
         log(f"Peer sync error: {e}"); return 0, 0
 
+# ─── Support SSH access (Phase 4, May 2026) ─────────────────────────────────
+# When the user enables "Support Access" on their dashboard, the agent:
+#   1. Detects this via heartbeat response: response["support_access"]["active"] == True
+#   2. Generates an ephemeral ed25519 keypair (one per session, destroyed on revoke)
+#   3. POSTs the pubkey to CP1 /api/provider/support-access/register-pubkey
+#      (CP1 validates + forwards to CP3 bastion-admin)
+#   4. Spawns ssh -R reverse tunnel to CP3
+# When support access is disabled, the agent kills the ssh process and wipes the key.
+
+import shutil as _shutil
+import signal as _signal
+
+SUPPORT_KEY_DIR = "/opt/devpn"
+SUPPORT_KEY_PATH = f"{SUPPORT_KEY_DIR}/support-key"
+SUPPORT_KEY_PUB_PATH = f"{SUPPORT_KEY_PATH}.pub"
+
+# Module-level state for the active support-access tunnel.
+# All access guarded by the implicit single-thread main loop.
+_relay_orphan_misses = {}  # port -> consecutive heartbeats absent from desired set (grace-period reconcile)
+_relay_peer_orphan_misses = {}  # wg-relay pubkey -> consecutive heartbeats absent (peer grace reconcile)
+_support_state = {
+    "ssh_pid": None,             # PID of the ssh -R subprocess (None if no tunnel)
+    "expires_at": None,          # ISO8601 string of when the window expires
+    "bastion_host": None,
+    "bastion_ssh_user": None,
+}
+
+
+def _support_log(msg):
+    log(f"[SUPPORT-ACCESS] {msg}")
+
+
+def _support_is_pid_alive(pid):
+    """Return True iff pid points to a live process. None-safe."""
+    if not pid:
+        return False
+    try:
+        import os as _os
+        _os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def _support_generate_keypair():
+    """Generate a fresh ed25519 keypair, return (privkey_path, pubkey_string).
+    Overwrites any existing keypair."""
+    import os as _os
+    _os.makedirs(SUPPORT_KEY_DIR, exist_ok=True)
+    # Remove any prior key (we always generate fresh per session)
+    for p in (SUPPORT_KEY_PATH, SUPPORT_KEY_PUB_PATH):
+        try:
+            _os.remove(p)
+        except FileNotFoundError:
+            pass
+    subprocess.check_call(
+        ["ssh-keygen", "-t", "ed25519", "-f", SUPPORT_KEY_PATH, "-N", "", "-C",
+         f"devpn-support-{int(time.time())}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    _os.chmod(SUPPORT_KEY_PATH, 0o600)
+    _os.chmod(SUPPORT_KEY_PUB_PATH, 0o644)
+    with open(SUPPORT_KEY_PUB_PATH) as f:
+        pub = f.read().strip()
+    return SUPPORT_KEY_PATH, pub
+
+
+def _support_register_pubkey_with_cp1(pid, pubkey):
+    """POST our pubkey to CP1's register-pubkey endpoint.
+    Returns response dict on success, None on failure."""
+    try:
+        cfg = load_config() or {}
+        agent_token = cfg.get("agent_token")
+        if not agent_token:
+            _support_log("No agent_token in config — cannot register pubkey")
+            return None
+        r = http_post(
+            f"{API_URL}/api/provider/support-access/register-pubkey",
+            {"provider_id": pid, "agent_token": agent_token, "pubkey": pubkey},
+        )
+        return r if isinstance(r, dict) else None
+    except Exception as e:
+        _support_log(f"register-pubkey HTTP failed: {e}")
+        return None
+
+
+def _support_open_tunnel(bastion_host, bastion_ssh_user, key_path):
+    """Spawn ssh -R reverse tunnel as a tracked subprocess. Returns PID or None."""
+    cmd = [
+        "ssh",
+        "-i", key_path,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=60",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "BatchMode=yes",
+        "-N",
+        "-R", "0:localhost:22",
+        f"{bastion_ssh_user}@{bastion_host}",
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,  # don't tie to agent's signal group
+        )
+        # Give it a moment to confirm it didn't immediately die
+        time.sleep(2)
+        if proc.poll() is not None:
+            _support_log(f"ssh tunnel exited immediately with code {proc.returncode}")
+            return None
+        return proc.pid
+    except Exception as e:
+        _support_log(f"ssh spawn failed: {e}")
+        return None
+
+
+def _support_close_tunnel():
+    """Kill the current support tunnel ssh process and wipe the keypair."""
+    pid = _support_state.get("ssh_pid")
+    if pid:
+        try:
+            import os as _os
+            _os.kill(pid, _signal.SIGTERM)
+            _support_log(f"Sent SIGTERM to ssh tunnel pid={pid}")
+            # Brief wait for graceful exit
+            for _ in range(10):
+                if not _support_is_pid_alive(pid):
+                    break
+                time.sleep(0.2)
+            # Force-kill if still alive
+            if _support_is_pid_alive(pid):
+                try:
+                    _os.kill(pid, _signal.SIGKILL)
+                except Exception:
+                    pass
+        except (OSError, ProcessLookupError):
+            pass
+    # Wipe key
+    import os as _os
+    for p in (SUPPORT_KEY_PATH, SUPPORT_KEY_PUB_PATH):
+        try:
+            _os.remove(p)
+        except FileNotFoundError:
+            pass
+    _support_state["ssh_pid"] = None
+    _support_state["expires_at"] = None
+    _support_state["bastion_host"] = None
+    _support_state["bastion_ssh_user"] = None
+
+
+def _support_startup_cleanup():
+    """On agent boot, kill any orphan ssh tunnel processes from a previous run
+    and wipe any leftover support keypair. Better to clean-slate than adopt."""
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-af", "ssh.*devpn-tunnel@"],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except subprocess.CalledProcessError:
+        out = ""
+    except Exception:
+        out = ""
+    killed = 0
+    for line in out.split(chr(10)):
+        if not line.strip():
+            continue
+        try:
+            opid = int(line.split()[0])
+            import os as _os
+            _os.kill(opid, _signal.SIGTERM)
+            killed += 1
+        except Exception:
+            pass
+    # Wipe any orphan key files
+    import os as _os
+    for p in (SUPPORT_KEY_PATH, SUPPORT_KEY_PUB_PATH):
+        try:
+            _os.remove(p)
+        except FileNotFoundError:
+            pass
+    if killed:
+        _support_log(f"Startup cleanup: killed {killed} orphan tunnel process(es)")
+
+
+def manage_support_access(hb_response, pid):
+    """Called once per heartbeat (after send_heartbeat returns).
+    
+    Inspects hb_response["support_access"] and reconciles local tunnel state:
+      - active=True and no tunnel: start
+      - active=True and tunnel running but dead: restart
+      - active=False and tunnel running: stop
+      - active=False and no tunnel: no-op (most common case)
+    """
+    if not isinstance(hb_response, dict):
+        return
+    sa = hb_response.get("support_access")
+    if not isinstance(sa, dict):
+        return  # Old server, no support_access field
+
+    is_active = bool(sa.get("active"))
+    have_tunnel = _support_state.get("ssh_pid") is not None
+    tunnel_alive = have_tunnel and _support_is_pid_alive(_support_state["ssh_pid"])
+
+    # State machine
+    if is_active and not have_tunnel:
+        # Start fresh tunnel
+        _support_log("User enabled support access — starting reverse tunnel")
+        bastion_host = sa.get("bastion_host")
+        bastion_user = sa.get("bastion_ssh_user")
+        if not bastion_host or not bastion_user:
+            _support_log("Missing bastion_host / bastion_ssh_user in heartbeat response — cannot start")
+            return
+        try:
+            key_path, pub = _support_generate_keypair()
+        except Exception as e:
+            _support_log(f"Keypair generation failed: {e}")
+            return
+        # Register pubkey with CP1 (which forwards to CP3)
+        reg = _support_register_pubkey_with_cp1(pid, pub)
+        if not reg or reg.get("status") != "ok":
+            _support_log(f"register-pubkey failed: {reg}")
+            try:
+                import os as _os
+                _os.remove(SUPPORT_KEY_PATH); _os.remove(SUPPORT_KEY_PUB_PATH)
+            except Exception:
+                pass
+            return
+        # Open the tunnel
+        ssh_pid = _support_open_tunnel(bastion_host, bastion_user, key_path)
+        if not ssh_pid:
+            _support_log("Tunnel failed to start")
+            return
+        _support_state["ssh_pid"] = ssh_pid
+        _support_state["expires_at"] = sa.get("expires_at")
+        _support_state["bastion_host"] = bastion_host
+        _support_state["bastion_ssh_user"] = bastion_user
+        _support_log(f"Tunnel established: pid={ssh_pid} expires={sa.get('expires_at')}")
+
+    elif is_active and have_tunnel and not tunnel_alive:
+        # ssh subprocess died, retry from scratch
+        _support_log(f"Tunnel pid={_support_state['ssh_pid']} died — restarting")
+        _support_state["ssh_pid"] = None
+        # Recursive single retry next heartbeat (don't loop here)
+
+    elif not is_active and have_tunnel:
+        # User disabled (or window expired)
+        _support_log("Support access disabled by user/expiry — closing tunnel")
+        _support_close_tunnel()
+
+
 def send_heartbeat(pid, peers):
     try:
         rx = sum(p["bytes_received"] for p in peers.values())
         tx = sum(p["bytes_sent"] for p in peers.values())
         act = sum(1 for p in peers.values() if p["active"])
-        data = {"provider_id": pid, "online": True, "current_users": len(peers), "bytes_sent": tx, "bytes_received": rx, "version": VERSION}
+        data = {"provider_id": pid, "online": True, "current_users": len(peers), "bytes_sent": tx, "bytes_received": rx, "version": VERSION, "image_version": IMAGE_VERSION}
+        # Handshake-counter signal — authoritative proof of inbound port reachability.
+        # Server uses these to compute connectivity_status without depending on UPnP state.
+        # Gracefully no-ops if wg interface is missing or 'wg' binary unavailable.
+        try:
+            _hs_out = subprocess.check_output(
+                ["wg", "show", WG_INTERFACE, "latest-handshakes"],
+                timeout=5, stderr=subprocess.DEVNULL
+            ).decode()
+            _now_ts = int(time.time())
+            _ages = []
+            _client_peers = []
+            _peer_count = 0
+            _hs_total = 0
+            for _line in _hs_out.strip().split("\n"):
+                if not _line:
+                    continue
+                _parts = _line.split("\t")
+                if len(_parts) >= 2:
+                    _peer_count += 1
+                    try:
+                        _ts = int(_parts[1])
+                        if _ts > 0:
+                            _hs_total += 1
+                            _age = _now_ts - _ts
+                            _ages.append(_age)
+                            _client_peers.append({"pk": _parts[0], "hs": _age})
+                    except (ValueError, IndexError):
+                        pass
+            data["wg_peer_count"] = _peer_count
+            data["wg_handshakes_total"] = _hs_total
+            data["client_peers"] = _client_peers  # [STEP 1] per-peer client handshake ages
+            if _ages:
+                data["last_handshake_age"] = min(_ages)
+        except Exception:
+            pass  # wg unavailable; server will treat fields as null
+
+        # ── wg0 DIAGNOSTICS (read-only telemetry, added 2026-06-05) ──
+        # Explicitly report the real state of the client-facing wg0 interface so we can SEE
+        # (fleet-wide, without SSH) whether wg0 is up, listening, and has the served peers
+        # applied. The block above silently swallows wg-unavailable; this surfaces it.
+        try:
+            _diag = {"iface_up": False, "listen_port": None,
+                     "peers_applied": 0, "expected_peers": len(peers)}
+            # interface up?
+            _lnk = subprocess.run(["ip", "link", "show", WG_INTERFACE],
+                                  capture_output=True, text=True)
+            _diag["iface_up"] = (_lnk.returncode == 0)
+            if _diag["iface_up"]:
+                # listen port + applied peer count straight from wg
+                try:
+                    _dump = subprocess.run(["wg", "show", WG_INTERFACE, "dump"],
+                                           capture_output=True, text=True, timeout=5).stdout
+                    _lines = [l for l in _dump.splitlines() if l.strip()]
+                    if _lines:
+                        # first line is the interface itself: privkey pubkey listen-port fwmark
+                        _if_fields = _lines[0].split("\t")
+                        if len(_if_fields) >= 3 and _if_fields[2].isdigit():
+                            _diag["listen_port"] = int(_if_fields[2])
+                        _diag["peers_applied"] = max(0, len(_lines) - 1)
+                except Exception as _we:
+                    _diag["wg_show_err"] = str(_we)[:80]
+            try:
+                with open("/opt/devpn/.wg0_lasterr") as _ef:
+                    _diag["last_err"] = _ef.read()[:300]
+            except Exception:
+                pass
+            data["wg0_diag"] = _diag
+        except Exception as _de2:
+            data["wg0_diag"] = {"error": str(_de2)[:100]}
         try:
             _cfg = load_config() or {}
             if _cfg.get("is_cgnat"): data["is_cgnat"] = _cfg["is_cgnat"]
-
+            # Authenticate the heartbeat (advances agent_token rollout) AND report our
+            # ACTUAL wg0 public key so CP1 can self-heal a stale stored key via the
+            # token-authed re-key path (Phase 2, 2026-06-07). The server keeps the key
+            # LOCKED unless a valid token accompanies the change, so this pair travels
+            # together. Any failure just omits the field (tokenless/Windows nodes keep
+            # the prior locked behavior — no regression).
+            _atok = _cfg.get("agent_token")
+            if _atok: data["agent_token"] = _atok
+            try:
+                _wgpub = subprocess.check_output(["wg", "show", WG_INTERFACE, "public-key"],
+                                                 timeout=5, stderr=subprocess.DEVNULL).decode().strip()
+                if _wgpub: data["wg_pubkey"] = _wgpub
+            except Exception:
+                pass  # wg unavailable (Windows / iface down) — omit; server keeps stored key
         except Exception as _de:
             log(f"Heartbeat config read error: {_de}")
+        # Report our wg-relay public key every heartbeat so CP1 always knows our relay
+        # capability — even with zero CGNAT peers. Enables failover to fresh relays
+        # without the chicken-and-egg of "pubkey only known after first assignment".
+        # Only direct (non-CGNAT) nodes can be relays.
+        try:
+            if _cfg.get("is_cgnat") not in ("true", "likely"):
+                _rkdir = "/opt/devpn/relay-keys"
+                _rpub = os.path.join(_rkdir, "relay_public.key")
+                _rpriv = os.path.join(_rkdir, "relay_private.key")
+                if not os.path.exists(_rpub) and not IS_WINDOWS:
+                    os.makedirs(_rkdir, exist_ok=True)
+                    _pk = subprocess.check_output(["wg", "genkey"]).decode().strip()
+                    with open(_rpriv, "w") as _f: _f.write(_pk)
+                    os.chmod(_rpriv, 0o600)
+                    _pubk = subprocess.check_output(["wg", "pubkey"], input=_pk.encode()).decode().strip()
+                    with open(_rpub, "w") as _f: _f.write(_pubk)
+                if os.path.exists(_rpub):
+                    with open(_rpub) as _f:
+                        data["relay_wg_pubkey"] = _f.read().strip()
+        except Exception:
+            pass  # relay key reporting is best-effort
+        # ── wg-relay PER-PEER TELEMETRY (4.4.19) ──
+        # Report each wg-relay peer keyed by pubkey (= cgnat_relay_pubkey) with handshake age +
+        # bytes, so CP1 gets per-NODE forwarding truth. wg-relay tunnels keepalive, so a peer
+        # handshake age < 180 = that node's tunnel is up even with zero client traffic.
+        try:
+            if not IS_WINDOWS:
+                _rlhs = subprocess.check_output(
+                    ["wg", "show", "wg-relay", "latest-handshakes"],
+                    timeout=5, stderr=subprocess.DEVNULL
+                ).decode()
+                _rltx = subprocess.check_output(
+                    ["wg", "show", "wg-relay", "transfer"],
+                    timeout=5, stderr=subprocess.DEVNULL
+                ).decode()
+                _rlnow = int(time.time())
+                _rlbytes = {}
+                for _rll in _rltx.strip().split("\n"):
+                    _rlp = _rll.split("\t")
+                    if len(_rlp) >= 3:
+                        try:
+                            _rlbytes[_rlp[0]] = int(_rlp[1]) + int(_rlp[2])
+                        except (ValueError, IndexError):
+                            pass
+                _rlpeers = []
+                for _rll in _rlhs.strip().split("\n"):
+                    _rlp = _rll.split("\t")
+                    if len(_rlp) >= 2 and _rlp[0]:
+                        try:
+                            _rlt = int(_rlp[1])
+                            _rlage = (_rlnow - _rlt) if _rlt > 0 else 999999
+                            _rlpeers.append({"k": _rlp[0], "a": _rlage, "b": _rlbytes.get(_rlp[0], 0)})
+                        except (ValueError, IndexError):
+                            pass
+                if _rlpeers:
+                    data["relay_peers"] = _rlpeers
+        except Exception:
+            pass  # not a relay / wg-relay down — omit field
         data.update(get_location_agent())
         for k in ("speed_mbps", "upload_mbps", "latency_ms"):
             v = run_speedtest_agent().get(k)
@@ -922,7 +1358,7 @@ def send_heartbeat(pid, peers):
             # Check for update notification in response
             if isinstance(r, dict) and r.get("update_available"):
                 log(f"UPDATE AVAILABLE: v{r.get('latest_version', '?')} (current: v{VERSION})")
-                return {"heartbeat": r, "update": True, "url": r.get("update_url"), "version": r.get("latest_version"), "force": VERSION < r.get("min_version", "0.0.0") if r.get("min_version") else False}
+                return {"heartbeat": r, "update": True, "url": r.get("update_url"), "version": r.get("latest_version"), "force": _vt(VERSION) < _vt(r.get("min_version", "0.0.0")) if r.get("min_version") else False}
             return {"heartbeat": r, "update": False}
         return None
     except Exception as e:
@@ -931,7 +1367,7 @@ def send_heartbeat(pid, peers):
 def report_bandwidth(pid, peers):
     try:
         s = [{"public_key": pk, "bytes_received": i["bytes_received"], "bytes_sent": i["bytes_sent"]} for pk, i in peers.items()]
-        if s: http_post(f"{API_URL}/api/provider/report-bandwidth", {"provider_id": pid, "sessions": s})
+        if s: http_post(f"{API_URL}/api/provider/report-bandwidth", {"provider_id": pid, "sessions": s}, token=AGENT_TOKEN)
     except: pass
 
 # ── Dashboard stats file + local HTTP API ────────────────────────────
@@ -1118,6 +1554,72 @@ def _stats_http_handler():
                     self.send_response(500)
                     self.end_headers()
                     self.wfile.write(str(e).encode())
+            elif self.path == '/api/setup-status':
+                # First-boot password display: tells dashboard whether to show setup screen.
+                # SECURITY (v4.4.26): pi_password + claim_code are returned ONLY to localhost
+                # callers (the on-device setup screen). Remote/LAN callers get setup_pending
+                # only -- never the credentials -- closing an unauthenticated LAN/CORS read of
+                # the OS password and claim code. Also auto-expires a never-acknowledged
+                # password file after SETUP_PWD_TTL so the window cannot stay open forever.
+                import json as _json
+                pwd_file = '/opt/devpn/initial-password.txt'
+                ack_file = '/opt/devpn/.password-acknowledged'
+                claim_files = [
+                    '/boot/firmware/devpn_claim_code.txt',
+                    '/boot/devpn_claim_code.txt',
+                    '/opt/devpn/claim-code.txt',
+                ]
+                SETUP_PWD_TTL = 72 * 3600  # auto-expire unacknowledged password after 72h
+                _peer = self.client_address[0] if self.client_address else ''
+                _is_local = _peer in ('127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost')
+                # Auto-expire a stale, never-acknowledged password file.
+                if os.path.exists(pwd_file) and not os.path.exists(ack_file):
+                    try:
+                        if (time.time() - os.path.getmtime(pwd_file)) > SETUP_PWD_TTL:
+                            os.remove(pwd_file)
+                    except Exception:
+                        pass
+                if os.path.exists(pwd_file) and not os.path.exists(ack_file):
+                    try:
+                        if _is_local:
+                            with open(pwd_file, 'r') as f:
+                                pwd = f.read().strip()
+                            claim = ''
+                            for cf in claim_files:
+                                if os.path.exists(cf):
+                                    with open(cf, 'r') as f:
+                                        claim = f.read().strip()
+                                    break
+                            payload = _json.dumps({
+                                'setup_pending': True,
+                                'claim_code': claim,
+                                'pi_password': pwd,
+                            }).encode()
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'application/json')
+                            self.send_header('Cache-Control', 'no-store')
+                            self.end_headers()
+                            self.wfile.write(payload)
+                        else:
+                            # Remote/LAN caller: signal pending, but never leak credentials.
+                            payload = _json.dumps({'setup_pending': True}).encode()
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'application/json')
+                            self.send_header('Access-Control-Allow-Origin', '*')
+                            self.send_header('Cache-Control', 'no-store')
+                            self.end_headers()
+                            self.wfile.write(payload)
+                    except Exception as e:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(str(e).encode())
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    self.wfile.write(b'{"setup_pending":false}')
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -1134,6 +1636,33 @@ def _stats_http_handler():
                     self.send_header('Access-Control-Allow-Origin', '*')
                     self.end_headers()
                     self.wfile.write(b'{"status":"update triggered"}')
+                except Exception as e:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(str(e).encode())
+            elif self.path == '/api/acknowledge-password':
+                # User tapped "I've written them down" on touchscreen.
+                # Mark acknowledged + delete the password file from disk.
+                try:
+                    ack_file = '/opt/devpn/.password-acknowledged'
+                    pwd_file = '/opt/devpn/initial-password.txt'
+                    os.makedirs('/opt/devpn', exist_ok=True)
+                    with open(ack_file, 'w') as f:
+                        f.write(str(time.time()))
+                    try:
+                        os.chmod(ack_file, 0o600)
+                    except Exception:
+                        pass
+                    if os.path.exists(pwd_file):
+                        try:
+                            os.remove(pwd_file)
+                        except Exception:
+                            pass
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"acknowledged"}')
                 except Exception as e:
                     self.send_response(500)
                     self.end_headers()
@@ -1193,6 +1722,113 @@ def ensure_nat_linux():
         log("NAT-FIX: Added FORWARD rules for wg0")
 
 
+_ipv6_last_log = 0
+
+def ensure_ipv6_disabled():
+    """Force IPv6 OFF on every interface, every heartbeat (self-heal; mirrors ensure_wg0_healthy).
+    DeVpn is IPv4-only: VPN clients need IPv4, the traffic verifier cannot probe IPv6, and IPv6 left
+    enabled can mask a loss of IPv4. Per-interface net.ipv6.conf.<if>.disable_ipv6=1 drops any SLAAC
+    address AND blocks the router advertisement from re-adding it (the all/default knobs alone do not,
+    which is why the install-time sysctl was ineffective on dual-stack/SLAAC nodes). Linux only.
+    SAFETY: only enforce when a usable global IPv4 exists, so an (unexpected) IPv6-only node is never
+    stranded; a CGNAT private IPv4 counts as global scope, so NAT'd nodes are covered."""
+    if platform.system() != "Linux":
+        return
+    try:
+        v4 = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                            capture_output=True, text=True).stdout.strip()
+        if not v4:
+            return  # no global IPv4 -> do NOT disable IPv6 (never strand a node)
+        v6_before = subprocess.run(["ip", "-6", "-o", "addr", "show", "scope", "global"],
+                                   capture_output=True, text=True).stdout.strip()
+        ifaces = [i for i in os.listdir("/sys/class/net") if i != "lo"]
+        for tgt in ifaces + ["all", "default"]:
+            subprocess.run(["sysctl", "-w", "net.ipv6.conf.%s.disable_ipv6=1" % tgt], capture_output=True)
+        if v6_before:
+            global _ipv6_last_log
+            _t = time.time()
+            if _t - _ipv6_last_log > 300:
+                log("[IPV6] enforced IPv6-off on %d iface(s); cleared global IPv6 (DeVpn is IPv4-only)" % len(ifaces))
+                _ipv6_last_log = _t
+    except Exception as e:
+        log("[IPV6] enforce error: %s" % e)
+
+
+def ensure_wg0_healthy():
+    """Self-heal the client-facing wg0 interface. Fixes two CONFIRMED 'green but dead' causes
+    (diagnosed 2026-06-05 via fleet wg0 telemetry):
+      GROUP A: wg0 interface DOWN -> bring it up (wg-quick up wg0).
+      GROUP B: wg0 listening on the WRONG port (not 51820) -> correct conf ListenPort + re-apply.
+    Idempotent: only acts when something is actually wrong; quiet when healthy.
+    Mirrors the wg-relay self-heal pattern. Linux only."""
+    if IS_WINDOWS:
+        return
+    try:
+        # Is wg0 up?
+        iface_up = subprocess.run(["ip", "link", "show", WG_INTERFACE],
+                                  capture_output=True).returncode == 0
+        if not iface_up:
+            # GROUP A: interface down -> bring it up from its conf.
+            # ROOT CAUSE (diagnosed 2026-06-06): wg-quick PostUp uses iptables; on minimal images
+            # iptables isn't installed -> wg-quick fails on PostUp and tears wg0 back down. Ensure it.
+            if shutil.which("iptables") is None:
+                log("WG0-FIX: iptables missing — installing (required by wg0 PostUp)")
+                subprocess.run(["apt-get", "install", "-y", "-qq", "iptables"],
+                               capture_output=True, timeout=120)
+            _errfile = "/opt/devpn/.wg0_lasterr"
+            if os.path.exists(WG_CONF):
+                _r = subprocess.run(["wg-quick", "up", WG_INTERFACE], capture_output=True, text=True)
+                if _r.returncode == 0:
+                    log("WG0-FIX: wg0 was down — brought it up")
+                    try: os.remove(_errfile)
+                    except Exception: pass
+                else:
+                    _err = (_r.stderr or _r.stdout or "unknown")[:300]
+                    log(f"WG0-FIX: wg0 bring-up failed: {_err}")
+                    try:
+                        with open(_errfile, "w") as _ef: _ef.write("wgquick_fail: " + _err)
+                    except Exception: pass
+            else:
+                log(f"WG0-FIX: wg0 down and no conf at {WG_CONF}")
+                try:
+                    with open(_errfile, "w") as _ef: _ef.write("no_conf at " + WG_CONF)
+                except Exception: pass
+            return  # next heartbeat will verify port
+
+        # wg0 is up — GROUP B: verify it's on the correct listen port (51820).
+        _dump = subprocess.run(["wg", "show", WG_INTERFACE, "dump"],
+                               capture_output=True, text=True, timeout=5).stdout
+        _lines = [l for l in _dump.splitlines() if l.strip()]
+        if not _lines:
+            return
+        _if_fields = _lines[0].split("\t")
+        cur_port = None
+        if len(_if_fields) >= 3 and _if_fields[2].isdigit():
+            cur_port = int(_if_fields[2])
+        if cur_port is not None and cur_port != 51820:
+            log(f"WG0-FIX: wg0 on wrong port {cur_port} (expected 51820) — correcting")
+            # Ensure conf has ListenPort = 51820, then re-apply.
+            try:
+                if os.path.exists(WG_CONF):
+                    with open(WG_CONF) as f:
+                        conf = f.read()
+                    import re as _re
+                    if _re.search(r"(?m)^\s*ListenPort\s*=", conf):
+                        conf = _re.sub(r"(?m)^\s*ListenPort\s*=.*$", "ListenPort = 51820", conf)
+                    else:
+                        # insert ListenPort under [Interface]
+                        conf = _re.sub(r"(?m)^(\[Interface\]\s*)$", r"\1\nListenPort = 51820", conf, count=1)
+                    with open(WG_CONF, "w") as f:
+                        f.write(conf)
+                # Re-apply: set the live port directly (fast) AND persist via conf above.
+                subprocess.run(["wg", "set", WG_INTERFACE, "listen-port", "51820"], capture_output=True)
+                log("WG0-FIX: wg0 listen-port set to 51820")
+            except Exception as _pe:
+                log(f"WG0-FIX: port correction error: {_pe}")
+    except Exception as _e:
+        log(f"WG0-FIX: ensure_wg0_healthy error: {_e}")
+
+
 
 # UPnP renewal — runs inside agent loop, no cron dependency
 _last_upnp_renewal = 0
@@ -1232,16 +1868,35 @@ def renew_upnp():
             log(f"UPnP renewed: {local_ip}:51820")
         else:
             log(f"UPnP renewal failed (rc={rc}): {err[:100]}")
-        # Renew relay ports if this node is a relay
+        # Renew relay ports if this node is a relay.
+        # CRITICAL FIX 2026-05-29 v4.4.5: UPnP mappings expire (~2.5h on most routers).
+        # The renewal must cover ALL active socat ports dynamically, not just hardcoded
+        # 51822 — otherwise CGNAT peers on other ports (51823, 51824, ...) silently lose
+        # connectivity after the initial mapping expires. (Found via Colombia routing
+        # via Lynbrook on port 51823 going dark overnight while Greece on 51822 stayed up.)
         try:
             result = subprocess.run(["ip", "link", "show", "wg-relay"], capture_output=True)
             if result.returncode == 0:
-                subprocess.run(["upnpc", "-a", local_ip, "51821", "51821", "UDP"], capture_output=True, timeout=10)
-                socat_check = subprocess.run(["pgrep", "-f", "UDP4-LISTEN:51822"], capture_output=True)
-                if socat_check.returncode == 0:
-                    subprocess.run(["upnpc", "-a", local_ip, "51822", "51822", "UDP"], capture_output=True, timeout=10)
-        except Exception:
-            pass
+                # Always renew the wg-relay control port
+                subprocess.run(["upnpc", "-a", local_ip, "51821", "51821", "UDP"],
+                               capture_output=True, timeout=10)
+                # Discover ALL active socat listen ports dynamically and renew each
+                import re as _re_upnp
+                ps_out = subprocess.run(["pgrep", "-af", "socat.*UDP4-LISTEN:"],
+                                        capture_output=True, text=True).stdout
+                ports_seen = set()
+                for line in ps_out.splitlines():
+                    m = _re_upnp.search(r"UDP4-LISTEN:(\d+)", line)
+                    if m:
+                        port = m.group(1)
+                        if port in ports_seen:
+                            continue
+                        ports_seen.add(port)
+                        subprocess.run(["upnpc", "-a", local_ip, port, port, "UDP"],
+                                       capture_output=True, timeout=10)
+                        log(f"UPnP renewed relay port {port} UDP")
+        except Exception as _e:
+            log(f"UPnP relay-port renewal error: {_e}")
     except Exception as e:
         log(f"UPnP renewal error: {e}")
 
@@ -1423,14 +2078,77 @@ def self_update(update_url, new_version):
         return False
 
 
+RELAY_PEERS_CACHE = os.path.join(CONFIG_DIR, "relay-peers.json")
+
+def _save_relay_peers(relay_peers):
+    """Persist last-known relay peers so the socat watchdog can keep UDP forwarders alive even
+    when a heartbeat returns an empty/partial peer list. Added 2026-06-11 (v4.4.25) after the
+    Woodbury relay's socat died and was never rebuilt."""
+    try:
+        import json as _json, time as _t
+        with open(RELAY_PEERS_CACHE, "w") as _f:
+            _json.dump({"ts": _t.time(), "peers": relay_peers}, _f)
+    except Exception:
+        pass
+
+
+def relay_socat_watchdog():
+    """Every heartbeat, independently verify this relay's socat UDP forwarders are alive and
+    restart any that died - decoupled from receiving a fresh peer list. Root-cause durable fix
+    for the 2026-06-11 Woodbury outage (socat crashed, never restarted). v4.4.25"""
+    import subprocess, json as _json, time as _t
+    try:
+        if not os.path.exists(RELAY_PEERS_CACHE):
+            return  # not a relay / never assigned peers
+        if subprocess.run(["ip", "link", "show", "wg-relay"], capture_output=True).returncode != 0:
+            return  # wg-relay not up; bring-up is configure_relay_peers' job
+        with open(RELAY_PEERS_CACHE) as _f:
+            _cached = _json.load(_f)
+        _peers = _cached.get("peers", [])
+        # Drain guard: if no non-empty refresh for >30 min, assume drained - stop maintaining.
+        if not _peers or (_t.time() - float(_cached.get("ts", 0))) > 1800:
+            return
+        _restarted = 0
+        for _peer in _peers:
+            _ts = _peer.get("tunnel_subnet"); _cp = _peer.get("client_relay_port")
+            if not (_ts and _cp):
+                continue
+            _parts = _ts.split("/")[0].split(".")
+            _tgt = f"{_parts[0]}.{_parts[1]}.{_parts[2]}.2"
+            _want_listen = f"UDP4-LISTEN:{_cp}"
+            _want_target = f"UDP4:{_tgt}:51820"
+            try:
+                _ps = subprocess.run(["pgrep", "-af", _want_listen], capture_output=True, text=True).stdout
+                _n_correct, _kill = _socat_dedupe_plan(_ps.splitlines(), _want_listen, _want_target)
+                for _pid in _kill:
+                    subprocess.run(["kill", _pid], capture_output=True)
+                if _n_correct < 1:
+                    subprocess.Popen(["socat", f"UDP4-LISTEN:{_cp},fork,reuseaddr,bind=0.0.0.0",
+                                      f"UDP4:{_tgt}:51820"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    _restarted += 1
+            except Exception:
+                pass
+        if _restarted:
+            log(f"[RELAY-WD] watchdog restarted {_restarted} dead socat forwarder(s)")
+    except Exception as _e:
+        log(f"[RELAY-WD] error: {_e}")
+
+
 def configure_relay_peers(relay_peers):
     """Configure wg-relay interface to accept CGNAT node tunnels."""
     import subprocess
 
     # Ensure socat is installed
     if subprocess.run(["which", "socat"], capture_output=True).returncode != 0:
-        subprocess.run(["apt-get", "install", "-y", "-qq", "socat"], capture_output=True)
-        log("[RELAY] Installed socat")
+        # apt-get update FIRST: stale package lists cause "Unable to locate package socat",
+        # a SILENT failure that left the relay unable to forward (logged a false success). v4.4.23
+        subprocess.run(["apt-get", "update", "-qq"], capture_output=True, timeout=180)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "socat"], capture_output=True, timeout=180)
+        if subprocess.run(["which", "socat"], capture_output=True).returncode == 0:
+            log("[RELAY] Installed socat")
+        else:
+            log("[RELAY] WARNING: socat install failed (apt) - relay cannot forward until resolved")
 
     WG_RELAY_IF = "wg-relay"
     WG_RELAY_PORT = 51821
@@ -1487,16 +2205,41 @@ def configure_relay_peers(relay_peers):
             current_peers = subprocess.check_output(["wg", "show", WG_RELAY_IF, "peers"]).decode().strip().split("\n")
             current_peers = set(p.strip() for p in current_peers if p.strip())
 
+            # Snapshot current allowed-ips + interface IPs so we only act when something is wrong
+            # (idempotent; avoids needless wg/ip churn each heartbeat).
+            _dump = subprocess.run(["wg", "show", WG_RELAY_IF, "dump"], capture_output=True, text=True).stdout
+            _cur_allowed = {}
+            for _ln in _dump.splitlines():
+                _f = _ln.split("\t")
+                if len(_f) >= 4 and _f[0] not in ("(none)", "off"):
+                    _cur_allowed[_f[0]] = _f[3]  # pubkey -> allowed-ips string
+            _ifout = subprocess.run(["ip", "addr", "show", WG_RELAY_IF], capture_output=True, text=True).stdout
+
+            # Process EVERY desired peer (not just new ones) so reassigned peers get their
+            # allowed-ips + interface IP corrected. This is the wg-relay peer self-heal —
+            # parallels the socat reconciler. (Fixed 2026-06-05 v4.4.8 — found via Vienna not
+            # routing: reassigned peer kept STALE allowed-ips from its old subnet + missing iface IP.)
             for peer in relay_peers:
                 pk = peer.get("cgnat_relay_pubkey")
-                if pk and pk not in current_peers and peer.get("tunnel_subnet"):
-                    parts = peer["tunnel_subnet"].split("/")[0].split(".")
-                    peer_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2/32"
-                    subprocess.run([
-                        "wg", "set", WG_RELAY_IF,
-                        "peer", pk,
-                        "allowed-ips", peer_ip
-                    ], capture_output=True)
+                if not (pk and peer.get("tunnel_subnet")):
+                    continue
+                parts = peer["tunnel_subnet"].split("/")[0].split(".")
+                peer_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2/32"
+                relay_iface_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.1/30"
+                is_new = pk not in current_peers
+                # (a) ensure allowed-ips matches the CURRENT desired subnet
+                if _cur_allowed.get(pk) != peer_ip:
+                    subprocess.run(["wg", "set", WG_RELAY_IF, "peer", pk,
+                                    "allowed-ips", peer_ip], capture_output=True)
+                    if not is_new:
+                        log(f"[RELAY] peer-reconcile: {peer.get('cgnat_provider_id')} allowed-ips "
+                            f"{_cur_allowed.get(pk)} -> {peer_ip}")
+                # (b) ensure the relay's own .1 interface IP exists for this /30
+                if relay_iface_ip.split("/")[0] not in _ifout:
+                    subprocess.run(["ip", "addr", "add", relay_iface_ip, "dev", WG_RELAY_IF], capture_output=True)
+                    _ifout += " " + relay_iface_ip  # avoid re-adding within this pass
+                    log(f"[RELAY] peer-reconcile: added interface IP {relay_iface_ip}")
+                if is_new:
                     log(f"[RELAY] Added peer {peer.get('cgnat_provider_id')}: {pk[:16]}...")
 
     except Exception as e:
@@ -1510,9 +2253,28 @@ def configure_relay_peers(relay_peers):
             cgnat_tunnel_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.2"
             client_port = peer.get("client_relay_port", 51822)
 
-            # Check if socat already running for this port
-            check = subprocess.run(["pgrep", "-f", f"UDP4-LISTEN:{client_port}"], capture_output=True)
-            if check.returncode != 0:
+            # Check if a CORRECT socat already exists (matching port AND target).
+            # Kill any stale ones (e.g. left over from a previous tunnel_subnet after reassignment).
+            # Multiple socats on the same port silently scramble UDP replies between them.
+            # (Fixed 2026-05-28 v4.4.4 — found via Popayán post-reassignment routing failure.)
+            want_target = f"UDP4:{cgnat_tunnel_ip}:51820"
+            want_listen = f"UDP4-LISTEN:{client_port}"
+            try:
+                ps_out = subprocess.run(["pgrep", "-af", want_listen],
+                                        capture_output=True, text=True).stdout
+                # [v4.4.20] exactly-one-socat-per-port: kill mismatched AND duplicate correct socats.
+                n_correct, kill_pids = _socat_dedupe_plan(ps_out.splitlines(), want_listen, want_target)
+                for _pid in kill_pids:
+                    try:
+                        subprocess.run(["kill", _pid], capture_output=True)
+                        log(f"[RELAY] v4.4.20 cleaned socat pid={_pid} on port {client_port} (mismatched/duplicate)")
+                    except Exception:
+                        pass
+                correct_running = n_correct >= 1
+            except Exception:
+                correct_running = False
+
+            if not correct_running:
                 subprocess.Popen([
                     "socat",
                     f"UDP4-LISTEN:{client_port},fork,reuseaddr,bind=0.0.0.0",
@@ -1528,6 +2290,123 @@ def configure_relay_peers(relay_peers):
                 except Exception as _ue:
                     log(f"[RELAY] UPnP mapping failed for port {client_port}: {_ue}")
 
+    # RECONCILE: kill any DeVpn relay socat whose port is NO LONGER in the desired peer set.
+    # This is the fix for stale-socat accumulation after reassignment churn — the old code only
+    # ADDED socats and killed same-port mismatches, but never removed socats for peers that left,
+    # so orphaned forwarders piled up and scrambled traffic. (Fixed 2026-06-05 v4.4.7.)
+    try:
+        global _relay_orphan_misses
+        desired_ports = set()
+        for peer in relay_peers:
+            if peer.get("tunnel_subnet") and peer.get("client_relay_port"):
+                desired_ports.add(str(peer.get("client_relay_port")))
+        # SAFETY: only reconcile when we have a non-empty desired set. An empty relay_peers
+        # (transient heartbeat hiccup, restart, or not-a-relay) must NOT trigger any kills.
+        ORPHAN_GRACE = 3  # consecutive heartbeats a port must be absent before we kill it (~90s)
+        if len(desired_ports) > 0:
+            ps_all = subprocess.run(["ps", "-eo", "pid,cmd"], capture_output=True, text=True).stdout
+            import re as _re
+            running_ports = {}
+            for line in ps_all.splitlines():
+                if "socat" in line and "UDP4-LISTEN:" in line and "fork,reuseaddr" in line:
+                    m = _re.search(r"UDP4-LISTEN:(\d+)", line)
+                    if not m:
+                        continue
+                    rp = m.group(1)
+                    if rp.isdigit() and 51820 <= int(rp) <= 51899:
+                        running_ports[rp] = line.split(None, 1)[0]  # port -> pid
+            # any desired port resets its miss counter
+            for dp in desired_ports:
+                _relay_orphan_misses.pop(dp, None)
+            # for running ports NOT desired: increment miss counter; kill only after grace
+            for rp, pid in running_ports.items():
+                if rp in desired_ports:
+                    continue
+                _relay_orphan_misses[rp] = _relay_orphan_misses.get(rp, 0) + 1
+                if _relay_orphan_misses[rp] >= ORPHAN_GRACE:
+                    try:
+                        subprocess.run(["kill", pid], capture_output=True)
+                        log(f"[RELAY] reconcile: killed orphaned socat pid={pid} port={rp} "
+                            f"(absent {_relay_orphan_misses[rp]} heartbeats)")
+                        try:
+                            subprocess.run(["upnpc", "-d", rp, "UDP"], capture_output=True, timeout=10)
+                        except Exception:
+                            pass
+                        _relay_orphan_misses.pop(rp, None)
+                    except Exception:
+                        pass
+                else:
+                    log(f"[RELAY] reconcile: port {rp} not in desired set "
+                        f"({_relay_orphan_misses[rp]}/{ORPHAN_GRACE} before kill)")
+            # clean counters for ports no longer running at all
+            for stale_p in list(_relay_orphan_misses.keys()):
+                if stale_p not in running_ports:
+                    _relay_orphan_misses.pop(stale_p, None)
+    except Exception as _re_err:
+        log(f"[RELAY] reconcile pass error: {_re_err}")
+
+    # RECONCILE: remove wg-relay PEERS no longer desired AND provably dead. Mirrors the socat
+    # grace reconciler but adds a STALENESS gate so a live-but-misrecorded tunnel is never cut
+    # (a serving relay tunnel rehandshakes within ~2 min). (Added v4.4.13.)
+    try:
+        global _relay_peer_orphan_misses
+        _WG_RELAY_IF = "wg-relay"
+        desired_pubkeys = set()
+        for peer in relay_peers:
+            _pk = peer.get("cgnat_relay_pubkey")
+            if _pk and peer.get("tunnel_subnet"):
+                desired_pubkeys.add(_pk)
+        PEER_ORPHAN_GRACE = 3
+        PEER_STALE_SECS = 600
+        if len(desired_pubkeys) > 0:
+            import time as _t
+            _now = int(_t.time())
+            _dump = subprocess.run(["wg", "show", _WG_RELAY_IF, "dump"], capture_output=True, text=True).stdout
+            _running = {}
+            for _ln in _dump.splitlines():
+                _f = _ln.split("\t")
+                if len(_f) >= 5 and _f[0] not in ("(none)", "off") and len(_f[0]) > 40:
+                    try:
+                        _running[_f[0]] = (int(_f[4]), _f[3] if len(_f) > 3 else "(none)")
+                    except Exception:
+                        _running[_f[0]] = (0, _f[3] if len(_f) > 3 else "(none)")
+            for _dpk in desired_pubkeys:
+                _relay_peer_orphan_misses.pop(_dpk, None)
+            for _rpk, _info in _running.items():
+                if _rpk in desired_pubkeys:
+                    continue
+                if isinstance(_info, tuple):
+                    _last_hs, _aips = _info
+                else:
+                    _last_hs, _aips = _info, "(none)"
+                _hs_age = (_now - _last_hs) if _last_hs > 0 else 1000000000
+                # Unroutable orphan: a peer NOT in the desired set whose allowed-ips was never
+                # set ((none)) carries zero routable
+                # traffic no matter how live it looks. The node keeps keepaliving it, so the
+                # staleness gate never fires and it squats forever ((none)-allowed-ips orphans
+                # observed on Lynbrook 2026-06-07). Prune these after the grace REGARDLESS of
+                # handshake age. Routable peers keep the staleness-gate protection unchanged.
+                _unroutable = _aips in ("(none)", "", None)  # only the never-set case; routable peers always have allowed-ips
+                if _hs_age < PEER_STALE_SECS and not _unroutable:
+                    _relay_peer_orphan_misses.pop(_rpk, None)
+                    continue
+                _relay_peer_orphan_misses[_rpk] = _relay_peer_orphan_misses.get(_rpk, 0) + 1
+                _why = ("unroutable allowed-ips=" + str(_aips)) if _unroutable else ("stale hs " + str(_hs_age) + "s")
+                if _relay_peer_orphan_misses[_rpk] >= PEER_ORPHAN_GRACE:
+                    try:
+                        subprocess.run(["wg", "set", _WG_RELAY_IF, "peer", _rpk, "remove"], capture_output=True)
+                        log("[RELAY] reconcile: removed orphan peer " + _rpk[:16] + "... (absent " + str(_relay_peer_orphan_misses[_rpk]) + " hb, " + _why + ")")
+                        _relay_peer_orphan_misses.pop(_rpk, None)
+                    except Exception:
+                        pass
+                else:
+                    log("[RELAY] reconcile: orphan peer " + _rpk[:16] + "... " + _why + " (" + str(_relay_peer_orphan_misses[_rpk]) + "/" + str(PEER_ORPHAN_GRACE) + " before remove)")
+            for _spk in list(_relay_peer_orphan_misses.keys()):
+                if _spk not in _running:
+                    _relay_peer_orphan_misses.pop(_spk, None)
+    except Exception as _pre_err:
+        log("[RELAY] peer reconcile error: " + str(_pre_err))
+
     # Register our relay pubkey with CP1 if not done
     try:
         config = load_config()
@@ -1542,6 +2421,42 @@ def configure_relay_peers(relay_peers):
                 log("[RELAY] Registered relay pubkey with CP1")
     except Exception as e:
         log(f"[RELAY] Failed to register relay pubkey: {e}")
+
+
+def _teardown_relay_client_tunnel(reason=""):
+    """CGNAT CLIENT-side teardown of our OUTBOUND wg-relay tunnel.
+
+    Brings wg-relay down (if up) and clears saved relay state, so a node that is
+    no longer assigned to a relay stops keepaliving it. Otherwise the old relay
+    keeps seeing fresh handshakes from us and its staleness-gated peer-prune can
+    never sweep our orphan peer (prune-gap found on Bronx 2026-06-06).
+
+    SAFETY: only call from the CGNAT-client path (is_cgnat true) AFTER a DEFINITIVE
+    'not assigned' from CP1. NEVER call on a relay/server node or on a transient API
+    failure — 'wg-relay' is the relay's SERVER interface there, and tearing it down
+    would drop every CGNAT tunnel that relay is carrying.
+    """
+    import subprocess as _sp
+    try:
+        _up = _sp.run(["ip", "link", "show", "wg-relay"], capture_output=True).returncode == 0
+    except Exception:
+        _up = False
+    if _up:
+        _sp.run(["wg-quick", "down", "wg-relay"], capture_output=True)
+        log(f"[CGNAT] Relay tunnel torn down (reason: {reason}) — releasing relay so its orphan peer can stale out")
+    try:
+        os.remove("/opt/devpn/.wg-relay-applied.conf")
+    except Exception:
+        pass
+    try:
+        _c = load_config()
+        if _c.get("relay_tunnel_active") or _c.get("relay_provider_id"):
+            _c["relay_tunnel_active"] = False
+            _c["relay_provider_id"] = None
+            _c["cgnat_relay_key_registered"] = False
+            save_config(_c)
+    except Exception:
+        pass
 
 
 def setup_cgnat_tunnel():
@@ -1560,8 +2475,15 @@ def setup_cgnat_tunnel():
     # Query CP1 for relay assignment FIRST (before handshake check)
     try:
         relay_info = http_get(f"{API_URL}/api/provider/my-relay?provider_id={pid}")
-        if not relay_info or not relay_info.get("assigned"):
-            log("[CGNAT] No relay assigned yet")
+        if not relay_info:
+            # Empty/None response = treat as transient; do NOT tear down a possibly-healthy tunnel.
+            log("[CGNAT] my-relay returned empty; leaving tunnel as-is")
+            return
+        if not relay_info.get("assigned"):
+            # DEFINITIVE un-assignment from CP1: stop keepaliving the old relay so its
+            # orphan peer goes stale and the relay-side staleness prune (4.4.13) sweeps it.
+            _teardown_relay_client_tunnel("CP1 reports not assigned")
+            log("[CGNAT] No relay assigned")
             return
     except Exception as e:
         log(f"[CGNAT] Failed to query relay: {e}")
@@ -1612,6 +2534,46 @@ def setup_cgnat_tunnel():
                     else:
                         log(f"[CGNAT] Tunnel handshake stale ({age}s), reconnecting...")
                         _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+                elif len(parts) >= 2 and int(parts[1]) == 0:
+                    # D2 (v4.4.6) — handshake_never self-heal.
+                    # Interface is UP but no WG handshake has EVER occurred. Likely cause:
+                    # our local relay keypair does not match what CP1 has registered as our
+                    # cgnat_relay_pubkey. After HEAL_THRESHOLD with no handshake, regenerate
+                    # the keypair + force re-registration. Bounded by HEAL_COOLDOWN to
+                    # prevent thrash. Bootstrap-safe: first observation initializes the
+                    # uptime tracker, doesn't heal immediately.
+                    HEAL_THRESHOLD_SEC = 30 * 60
+                    HEAL_COOLDOWN_SEC = 60 * 60
+                    now_ts = time.time()
+                    iface_first_up = config.get("relay_iface_setup_at")
+                    if not iface_first_up:
+                        # Bootstrap: never seen this state before. Start the clock; check next cycle.
+                        config["relay_iface_setup_at"] = now_ts
+                        save_config(config)
+                        log(f"[CGNAT] D2 bootstrap: tracking iface uptime from now (no handshake observed yet)")
+                    else:
+                        iface_age = now_ts - iface_first_up
+                        last_heal = config.get("relay_key_last_healed", 0)
+                        cooldown_ok = (now_ts - last_heal) > HEAL_COOLDOWN_SEC
+                        if iface_age > HEAL_THRESHOLD_SEC and cooldown_ok:
+                            log(f"[CGNAT] HEAL: no handshake in {iface_age/60:.0f} min — regenerating relay keypair (likely stale CP1 registration)")
+                            _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+                            for keyfile in ["cgnat_relay_private.key", "cgnat_relay_public.key"]:
+                                kp = os.path.join(RELAY_KEY_DIR, keyfile)
+                                if os.path.exists(kp):
+                                    try:
+                                        os.remove(kp)
+                                    except Exception:
+                                        pass
+                            config["cgnat_relay_key_registered"] = False
+                            config["relay_tunnel_active"] = False
+                            config["relay_key_last_healed"] = now_ts
+                            config["relay_iface_setup_at"] = now_ts  # reset observation window
+                            save_config(config)
+                            log(f"[CGNAT] HEAL complete — fresh keypair will be generated + re-registered on next pass")
+                            return  # Let next heartbeat tick handle the rebuild
+                        else:
+                            log(f"[CGNAT] D2 watch: no handshake yet ({iface_age/60:.0f}/{HEAL_THRESHOLD_SEC/60:.0f} min, cooldown_ok={cooldown_ok})")
         except Exception:
             pass
 
@@ -1651,7 +2613,8 @@ def setup_cgnat_tunnel():
         try:
             resp = http_post(f"{API_URL}/api/provider/register-relay-key", {
                 "provider_id": pid,
-                "relay_public_key": cgnat_pubkey
+                "relay_public_key": cgnat_pubkey,
+                "agent_token": config.get("agent_token")
             })
             if resp:
                 config["cgnat_relay_key_registered"] = True
@@ -1681,13 +2644,120 @@ def setup_cgnat_tunnel():
         f.write(conf)
     os.chmod(conf_path, 0o600)
 
+    # Idempotent bring-up: if wg-relay is already up, it must be torn down before
+    # re-applying (wg-quick up fails on an existing iface). This also ensures a NEW
+    # relay assignment's config actually takes effect instead of silently failing.
+    # (Fixed 2026-06-05 v4.4.7 — found via green-but-dead relay-reassignment debugging.)
+    _iface_up = _sp.run(["ip", "link", "show", WG_RELAY_IF], capture_output=True).returncode == 0
+    _newconf = conf
+    _curconf = ""
+    _cfgfile = "/opt/devpn/.wg-relay-applied.conf"
     try:
-        _sp.run(["wg-quick", "up", WG_RELAY_IF], capture_output=True, check=True)
-        log(f"[CGNAT] Tunnel UP to relay {relay_ip}:{relay_port}")
+        with open(_cfgfile) as _cf:
+            _curconf = _cf.read()
+    except Exception:
+        _curconf = ""
+    if _iface_up and _curconf == _newconf:
+        # Already up with identical config — nothing to do (avoids log spam + needless churn).
         config["relay_tunnel_active"] = True
         save_config(config)
-    except _sp.CalledProcessError as e:
-        log(f"[CGNAT] Failed to start tunnel: {e}")
+    else:
+        if _iface_up:
+            _sp.run(["wg-quick", "down", WG_RELAY_IF], capture_output=True)
+        try:
+            _sp.run(["wg-quick", "up", WG_RELAY_IF], capture_output=True, check=True)
+            log(f"[CGNAT] Tunnel UP to relay {relay_ip}:{relay_port}")
+            config["relay_tunnel_active"] = True
+            save_config(config)
+            try:
+                with open(_cfgfile, "w") as _cf:
+                    _cf.write(_newconf)
+            except Exception:
+                pass
+        except _sp.CalledProcessError as e:
+            log(f"[CGNAT] Failed to start tunnel: {e.stderr.decode()[:200] if e.stderr else e}")
+
+AGENT_TOKEN = None
+
+def _read_wg_privkey(wg_conf):
+    try:
+        with open(wg_conf) as f:
+            for line in f:
+                if line.strip().lower().startswith("privatekey"):
+                    return line.split("=", 1)[1].strip()
+    except Exception:
+        return None
+    return None
+
+def _bs_x25519(k_bytes, u_bytes):
+    P=2**255-19; A24=121665
+    k=bytearray(k_bytes); k[0]&=248; k[31]&=127; k[31]|=64; k=int.from_bytes(k,"little")
+    u=bytearray(u_bytes); u[31]&=127; x1=int.from_bytes(u,"little")%P
+    x2,z2,x3,z3,swap=1,0,x1,1,0
+    for t in range(254,-1,-1):
+        kt=(k>>t)&1; swap^=kt
+        if swap: x2,x3=x3,x2; z2,z3=z3,z2
+        swap=kt
+        A=(x2+z2)%P; AA=(A*A)%P; B=(x2-z2)%P; BB=(B*B)%P; E=(AA-BB)%P
+        C=(x3+z3)%P; D=(x3-z3)%P; DA=(D*A)%P; CB=(C*B)%P
+        x3=((DA+CB)%P); x3=(x3*x3)%P; z3=((DA-CB)%P); z3=(x1*(z3*z3%P))%P
+        x2=(AA*BB)%P; z2=(E*((AA+A24*E)%P))%P
+    if swap: x2,x3=x3,x2; z2,z3=z3,z2
+    return ((x2*pow(z2,P-2,P))%P).to_bytes(32,"little")
+
+def _bs_hkdf(ikm,salt,info,length):
+    import hmac as _h,hashlib as _hl
+    if not salt: salt=b"\x00"*32
+    prk=_h.new(salt,ikm,_hl.sha256).digest(); okm=b""; t=b""; i=1
+    while len(okm)<length:
+        t=_h.new(prk,t+info+bytes([i]),_hl.sha256).digest(); okm+=t; i+=1
+    return okm[:length]
+
+def _bs_keystream(key,nonce,n):
+    import hmac as _h,hashlib as _hl
+    out=b""; ctr=0
+    while len(out)<n:
+        out+=_h.new(key,nonce+ctr.to_bytes(4,"big"),_hl.sha256).digest(); ctr+=1
+    return out[:n]
+
+def _bs_unseal(blob, recipient_priv32):
+    import hmac as _h,hashlib as _hl
+    eph_pub,nonce,tag,ct=blob[:32],blob[32:48],blob[-32:],blob[48:-32]
+    shared=_bs_x25519(recipient_priv32,eph_pub)
+    my_pub=_bs_x25519(recipient_priv32,(9).to_bytes(32,"little"))
+    okm=_bs_hkdf(shared,eph_pub+my_pub,b"devpn-bootstrap-token-v2",64)
+    ek,mk=okm[:32],okm[32:]
+    exp=_h.new(mk,eph_pub+nonce+ct,_hl.sha256).digest()
+    if not _h.compare_digest(exp,tag): raise ValueError("auth failed")
+    return bytes(a^b for a,b in zip(ct,_bs_keystream(ek,nonce,len(ct))))
+
+
+def bootstrap_token_if_missing(config, wg_conf, api_url):
+    """SEC bootstrap: with no agent_token, prove our WireGuard identity to fetch it.
+    Server seals the token to our registered wg_pubkey (X25519 ECIES); only we can open it."""
+    if config.get("agent_token"):
+        return config
+    pid = config.get("provider_id")
+    if not pid:
+        return config
+    privkey_b64 = _read_wg_privkey(wg_conf)
+    if not privkey_b64:
+        log("[bootstrap] no wg PrivateKey found; skip"); return config
+    resp = http_post(api_url + "/api/provider/bootstrap-token", {"provider_id": pid})
+    sealed_b64 = (resp or {}).get("sealed")
+    if not sealed_b64:
+        log("[bootstrap] no sealed token in response"); return config
+    try:
+        import base64 as _b64
+        priv = _b64.b64decode(privkey_b64); blob = _b64.b64decode(sealed_b64)
+        token = _bs_unseal(blob, priv).decode()
+    except Exception as _e:
+        log("[bootstrap] unseal failed: " + str(_e)); return config
+    config["agent_token"] = token
+    save_config(config)
+    log("[bootstrap] agent_token recovered and persisted")
+    return config
+
 
 def run_agent():
     log("=" * 55)
@@ -1697,6 +2767,13 @@ def run_agent():
     config = load_config()
     pid = config.get("provider_id")
     if not pid: log("ERROR: No provider_id in config"); sys.exit(1)
+    if not config.get("agent_token"):
+        try:
+            config = bootstrap_token_if_missing(config, WG_CONF, API_URL)
+        except Exception as _be:
+            log("[bootstrap] error: " + str(_be))
+    global AGENT_TOKEN
+    AGENT_TOKEN = config.get("agent_token")
     log(f"Provider: {pid}")
     log(f"API: {API_URL}")
     log("")
@@ -1714,6 +2791,12 @@ def run_agent():
     # Immediate UPnP renewal on agent start
     renew_upnp()
 
+    # Support-access: clean up any orphan tunnel from a previous run
+    try:
+        _support_startup_cleanup()
+    except Exception as _cleanup_e:
+        log(f"[SUPPORT-ACCESS] startup cleanup error: {_cleanup_e}")
+
     last_sync = 0
 
     while True:
@@ -1723,8 +2806,21 @@ def run_agent():
             hb_result = send_heartbeat(pid, peers)
             report_bandwidth(pid, peers)
 
+            # Manage support-access tunnel (Phase 4, May 2026)
+            try:
+                if hb_result and isinstance(hb_result.get("heartbeat"), dict):
+                    manage_support_access(hb_result["heartbeat"], pid)
+            except Exception as _sa_e:
+                log(f"[SUPPORT-ACCESS] manage error: {_sa_e}")
+
             # Auto-repair NAT rules if lost
             ensure_nat_linux()
+
+            # Auto-repair wg0 (client interface): down -> up, wrong port -> 51820 (v4.4.10)
+            ensure_wg0_healthy()
+
+            # Force IPv6 off (DeVpn is IPv4-only) — self-heal, beats SLAAC re-add (v4.4.15)
+            ensure_ipv6_disabled()
 
             # Renew UPnP port mapping (every 30 min, inside agent — no cron needed)
             renew_upnp()
@@ -1785,9 +2881,16 @@ def run_agent():
                 try:
                     _rp = hb_result["heartbeat"].get("relay_peers", [])
                     if _rp:
+                        _save_relay_peers(_rp)
                         configure_relay_peers(_rp)
                 except Exception as _re:
                     log(f"Relay peer config error: {_re}")
+                # [v4.4.25] socat watchdog: keep relay forwarders alive even if a heartbeat
+                # returned no/empty peer list (root-cause fix for the Woodbury socat-death outage).
+                try:
+                    relay_socat_watchdog()
+                except Exception as _wde:
+                    log(f"Relay watchdog error: {_wde}")
 
                 # If CGNAT node, maintain tunnel to relay
                 try:
