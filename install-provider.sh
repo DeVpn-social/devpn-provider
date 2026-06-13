@@ -59,24 +59,29 @@ echo "  DeVpn Provider Installer (DIY)"
 echo "══════════════════════════════════════════════════════════"
 echo ""
 
-# --- Disable IPv6 (force IPv4 for traffic verification) ---
-info "Disabling IPv6 (required for traffic verification)..."
+# --- Disable IPv6 (DeVpn is IPv4-only) ---
+info "Disabling IPv6 (DeVpn is IPv4-only)..."
+# Per-interface disable_ipv6=1 actually drops a SLAAC address AND blocks the router advertisement
+# from re-adding it; all/default alone is unreliable on SLAAC networks.
+for _if in $(ls /sys/class/net 2>/dev/null | grep -vx lo); do
+    sysctl -w net.ipv6.conf.$_if.disable_ipv6=1 > /dev/null 2>&1
+done
 sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
 sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1
-if ! grep -q "net.ipv6.conf.all.disable_ipv6" /etc/sysctl.conf 2>/dev/null; then
-    echo "" >> /etc/sysctl.conf
-    echo "# DeVpn — disable IPv6 for traffic verification" >> /etc/sysctl.conf
-    echo "net.ipv6.conf.all.disable_ipv6=1" >> /etc/sysctl.conf
-    echo "net.ipv6.conf.default.disable_ipv6=1" >> /etc/sysctl.conf
-fi
-sysctl -p > /dev/null 2>&1 || true
-info "IPv6 disabled — node will report IPv4 for verification"
+# Best-effort persistence across reboot (the agent re-enforces per-interface every heartbeat).
+cat > /etc/sysctl.d/99-devpn-no-ipv6.conf <<'SYSCTL'
+# DeVpn - IPv4-only platform; disable IPv6
+net.ipv6.conf.all.disable_ipv6=1
+net.ipv6.conf.default.disable_ipv6=1
+SYSCTL
+sysctl --system > /dev/null 2>&1 || true
+info "IPv6 disabled — node is IPv4-only (agent re-enforces every heartbeat)"
 
 # ─── Install dependencies ───────────────────────────────────────────
 info "Installing dependencies..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq > /dev/null 2>&1
-apt-get install -y -qq wireguard python3 python3-pip python3-venv curl jq miniupnpc speedtest-cli > /dev/null 2>&1 || true
+apt-get install -y -qq wireguard iptables python3 python3-pip python3-venv curl jq miniupnpc socat speedtest-cli > /dev/null 2>&1 || true
 log "Dependencies installed"
 
 # ─── Check Python 3 ─────────────────────────────────────────────────
@@ -151,7 +156,22 @@ else
 fi
 
 # ─── Generate provider ID ───────────────────────────────────────────
-HOSTNAME_HASH=$(hostname | md5sum | head -c 8)
+# Derive the node ID from the per-node provisioning token (--token), which is
+# mandatory and unique per node. Guarantees: (a) two different tokens always
+# yield two different node IDs, and (b) reinstalling the SAME token (even on a
+# rebuilt or cloned VM) re-resolves to the SAME node instead of orphaning it.
+# Machine fingerprint stays only as a fallback for the empty-token case.
+# NOTE: machine-id alone is unsafe -- it is baked into VM/cloud images and is
+# identical across every clone, which previously caused diy-* ID collisions.
+if [ -n "$DIY_TOKEN" ]; then
+    _UNIQ="tok:${DIY_TOKEN}"
+else
+    _MID=$(cat /etc/machine-id 2>/dev/null)
+    _CPUSER=$(grep -i '^serial' /proc/cpuinfo 2>/dev/null | awk '{print $3}' | tail -1)
+    _UNIQ="${_CPUSER}${_MID}"
+    [ -z "$_UNIQ" ] && _UNIQ="$(hostname)-$(head -c16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+fi
+HOSTNAME_HASH=$(printf '%s' "$_UNIQ" | md5sum | head -c 8)
 PROVIDER_ID="diy-${HOSTNAME_HASH}"
 
 # Check if already installed (idempotent)
@@ -320,33 +340,18 @@ wg-quick up wg0
 systemctl enable wg-quick@wg0 2>/dev/null || true
 log "WireGuard wg0 configured and running"
 
-# --- Verify port 51820 is reachable from the internet ---
+# --- Post-install status ---
+# Note: removed external port-check (portchecker.io is no longer responding
+# and the control-plane fallback had mismatched semantics). The agent's first
+# heartbeat is the real signal that the node is alive; the dashboard shows
+# traffic-serving status once sessions begin.
 if [ -n "$PUBLIC_IP" ]; then
-    info "Verifying port 51820 (UDP) is reachable from the internet..."
-    sleep 2
-    PORT_OPEN=false
-    # Try external port check service
-    PORT_RESULT=$(curl -4 -s --max-time 12 "https://portchecker.io/api/v1/query" \
-        -H "Content-Type: application/json" \
-        -d "{\"host\":\"$PUBLIC_IP\",\"ports\":[\"51820\"]}" 2>/dev/null || echo "{}")
-    if echo "$PORT_RESULT" | grep -qi '"open"'; then
-        PORT_OPEN=true
-    fi
-    # Backup: try control plane verify endpoint
-    if [ "$PORT_OPEN" = false ]; then
-        VERIFY_RESULT=$(curl -4 -s --max-time 12 "$API_URL/api/provider/verify/$PUBLIC_IP" 2>/dev/null || echo "{}")
-        if echo "$VERIFY_RESULT" | grep -qi '"reachable".*true\|"verified".*true'; then
-            PORT_OPEN=true
-        fi
-    fi
-    if [ "$PORT_OPEN" = true ]; then
-        info "Port 51820 verified OPEN — your node will pass traffic verification!"
-    else
-        warn "WARNING: Port 51820 may not be reachable from the internet."
-        info "Your node may fail traffic verification and not earn rewards."
-        warn "Fix: curl -sSL https://api.devpn.org/static/fix-network.sh | sudo bash"
-        warn "Help: https://devpn.org/help-port-forward"
-    fi
+    info "Node registered: $PROVIDER_ID at $PUBLIC_IP"
+    info "The agent is starting now. It will heartbeat to the control plane shortly."
+    info ""
+    info "Check your node status at: https://devpn.org/provider-dashboard"
+    info "If your node doesn't appear online within 5 minutes, see:"
+    info "  https://devpn.org/help-port-forward"
 fi
 
 # ─── Save config ────────────────────────────────────────────────────
@@ -403,29 +408,62 @@ systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
 log "Service $SERVICE_NAME created and started"
 
-# ─── Print summary ──────────────────────────────────────────────────
+# ─── End-to-end self-test: confirm the node can ACTUALLY serve traffic ──
+# A node that registers and shows "online" is NOT necessarily reachable. This
+# step asks the control plane to run a real reachability probe and reports the
+# HONEST result + what to do if it's not yet reachable. (Added 2026-06-05.)
+echo ""
+echo "  Verifying your node can actually serve traffic (this takes ~60s)..."
+SELFTEST_RESULT="unknown"
+SELFTEST_JSON=""
+# Give the agent time to register, exchange keys, and (if CGNAT) establish its relay tunnel.
+for attempt in 1 2 3 4 5 6; do
+    sleep 20
+    SELFTEST_JSON=$(curl -sS --max-time 70 -X POST \
+        "${API_URL}/api/provider/self-test/${PROVIDER_ID}" \
+        -H "Content-Type: application/json" -d '{}' 2>/dev/null || echo "")
+    SELFTEST_RESULT=$(echo "$SELFTEST_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('result','unknown'))" 2>/dev/null || echo "unknown")
+    if [ "$SELFTEST_RESULT" = "reachable" ]; then break; fi
+    echo "  ... not reachable yet (attempt $attempt/6), retrying..."
+done
+
+# ─── Print summary (reflects the HONEST self-test result) ───────────
+# Parse headline + fix steps from the self-test JSON for display.
+ST_HEADLINE=$(echo "$SELFTEST_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('headline',''))" 2>/dev/null || echo "")
 echo ""
 echo "══════════════════════════════════════════════════════════"
-echo -e "  ${GREEN}SETUP COMPLETE!${NC}"
+if [ "$SELFTEST_RESULT" = "reachable" ]; then
+    echo -e "  ${GREEN}✓ SETUP COMPLETE — NODE VERIFIED & SERVING${NC}"
+else
+    echo -e "  ${YELLOW:-$GREEN}⚠ SETUP DONE — ACTION NEEDED TO START EARNING${NC}"
+fi
 echo "══════════════════════════════════════════════════════════"
 echo ""
 echo "  Provider ID:   $PROVIDER_ID"
 echo "  Location:      $CITY, $COUNTRY"
 echo "  Public IP:     ${PUBLIC_IP:-unknown}"
 echo "  Tunnel:        10.0.0.1/24 :51820"
-if [ "$PORT_FORWARD_NEEDED" = true ]; then
-echo "  Connectivity:  PORT FORWARD NEEDED (UDP 51820)"
-echo "  Help:          https://devpn.org/help/port-forward"
-elif [ "$UPNP_ENABLED" = true ]; then
-echo "  Connectivity:  UPnP (direct)"
+echo ""
+if [ "$SELFTEST_RESULT" = "reachable" ]; then
+    echo -e "  ${GREEN}Status: VERIFIED${NC} — a test client reached your node successfully."
+    echo "  You're all set. Earnings will appear on your dashboard."
+else
+    echo -e "  ${YELLOW:-$GREEN}Status: NOT YET REACHABLE${NC}"
+    [ -n "$ST_HEADLINE" ] && echo "  $ST_HEADLINE"
+    echo ""
+    echo "  WHAT TO DO:"
+    echo "$SELFTEST_JSON" | python3 -c "import sys,json
+try:
+    for i,f in enumerate(json.load(sys.stdin).get('fix',[]),1): print(f'    {i}. {f}')
+except: print('    Check your connection and re-test from your dashboard.')" 2>/dev/null
+    echo ""
+    echo "  Your node will NOT earn until it shows VERIFIED."
+    echo "  Re-test anytime from your dashboard after making changes."
 fi
+echo ""
 echo "  Config:        $CONFIG_FILE"
 echo "  Service:       $SERVICE_NAME"
-echo ""
 echo "  Dashboard:     https://devpn.org/provider-dashboard"
-echo ""
-echo "  Your node is linked to your account automatically."
-echo "  Earnings will appear on your provider dashboard."
 echo ""
 echo "══════════════════════════════════════════════════════════"
 echo ""
