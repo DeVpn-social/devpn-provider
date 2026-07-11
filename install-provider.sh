@@ -26,10 +26,13 @@ info() { echo -e "${CYAN}[...]${NC} $1"; }
 
 # ─── Parse arguments ────────────────────────────────────────────────
 DIY_TOKEN=""
+PROVIDER_EMAIL=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --token) DIY_TOKEN="$2"; shift 2 ;;
         --token=*) DIY_TOKEN="${1#*=}"; shift ;;
+        --email) PROVIDER_EMAIL="$2"; shift 2 ;;
+        --email=*) PROVIDER_EMAIL="${1#*=}"; shift ;;
         *) shift ;;
     esac
 done
@@ -51,6 +54,32 @@ fi
 if [ "$(uname -s)" != "Linux" ]; then
     err "This installer only supports Linux."
     exit 1
+fi
+
+# ─── Capture provider email (required) ──────────────────────────────
+if [ -z "$PROVIDER_EMAIL" ]; then
+    if [ -e /dev/tty ]; then
+        while true; do
+            printf "${CYAN}Enter your email (we will send your node ID + recovery code): ${NC}" > /dev/tty
+            read -r _EMAIL1 < /dev/tty
+            printf "${CYAN}Confirm your email: ${NC}" > /dev/tty
+            read -r _EMAIL2 < /dev/tty
+            if [ "$_EMAIL1" != "$_EMAIL2" ]; then
+                printf "${YELLOW}Emails do not match - please try again.${NC}\n" > /dev/tty
+                continue
+            fi
+            if ! printf "%s" "$_EMAIL1" | grep -qE '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'; then
+                printf "${YELLOW}That does not look like a valid email - please try again.${NC}\n" > /dev/tty
+                continue
+            fi
+            PROVIDER_EMAIL="$_EMAIL1"
+            break
+        done
+        log "Email captured: $PROVIDER_EMAIL"
+    else
+        err "Email is required. Re-run with: --email you@example.com"
+        exit 1
+    fi
 fi
 
 echo ""
@@ -195,6 +224,7 @@ print(json.dumps({
     'country': '$COUNTRY',
     'max_concurrent_users': 10,
     'diy_token': '$DIY_TOKEN',
+    'email': '$PROVIDER_EMAIL',
     'upnp_enabled': False,
     'external_ip': '$PUBLIC_IP',
     'wg_port': 51820
